@@ -6,8 +6,8 @@ android {
         applicationId 'com.down2space.pocketsculpt'
         minSdk 30
         targetSdk 34
-        versionCode (System.getenv('BUILD_NUMBER') ?: '1') as int
-        versionName '1.' + (System.getenv('BUILD_NUMBER') ?: '0')
+        versionCode Integer.parseInt(System.getenv('BUILD_NUMBER') ?: '1')
+        versionName("1." + (System.getenv('BUILD_NUMBER') ?: '0'))
     }
     signingConfigs {
         release { storeFile file('../tools/pocketsculpt.jks'); storePassword 'pocketsculpt'; keyAlias 'pocketsculpt'; keyPassword 'pocketsculpt' }
