@@ -18,10 +18,19 @@ jobs:
         with: { gradle-version: '8.9' }
       - name: Build
         env: { BUILD_NUMBER: '${{ github.run_number }}' }
-        run: gradle :app:assembleRelease --no-daemon
+        run: |
+          set -o pipefail
+          gradle :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
       - name: Publish release
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
           cp app/build/outputs/apk/release/app-release.apk PocketSculpt.apk
           gh release delete latest -y --cleanup-tag || true
           gh release create latest PocketSculpt.apk --title "PocketSculpt 1.${{ github.run_number }}" --notes "${{ github.event.head_commit.message }}" --latest
+      - name: Share the build log when it fails
+        if: failure()
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          tail -c 60000 build.log > build-log.txt || echo "no log" > build-log.txt
+          gh release delete build-log -y --cleanup-tag || true
+          gh release create build-log build-log.txt --title "Last failed build log" --notes "Run ${{ github.run_number }}" --prerelease

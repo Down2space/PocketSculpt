@@ -14,7 +14,7 @@ android {
     }
     buildTypes { release { minifyEnabled false; signingConfig signingConfigs.release } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
-    lint { checkReleaseBuilds false; abortOnError false }
+    lint { checkReleaseBuilds = false; abortOnError = false }
     androidResources { noCompress += ['json', 'glb', 'woff2', 'js', 'html'] }
 }
 dependencies { implementation 'androidx.webkit:webkit:1.11.0' }
