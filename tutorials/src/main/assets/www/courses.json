@@ -1,0 +1,67 @@
+[
+ {
+  "id": "c1",
+  "title": "Beginner",
+  "desc": "Set up a project, move around the 3D view, learn the tabs, save, open, delete and export.",
+  "lessons": [
+   {
+    "id": "c1-01-start",
+    "title": "The start screen and your first project",
+    "sub": "Pick a project type, choose a base, and start.",
+    "dur": 83,
+    "video": "videos/c1-01-start.mp4",
+    "poster": "videos/c1-01-start.jpg"
+   },
+   {
+    "id": "c1-02-view",
+    "title": "Moving around the 3D view",
+    "sub": "Turn, zoom and frame your model with your fingers.",
+    "dur": 126,
+    "video": "videos/c1-02-view.mp4",
+    "poster": "videos/c1-02-view.jpg"
+   },
+   {
+    "id": "c1-03-tabs",
+    "title": "The workspaces: what each tab is for",
+    "sub": "A quick tour of the tabs along the bottom.",
+    "dur": 92,
+    "video": "videos/c1-03-tabs.mp4",
+    "poster": "videos/c1-03-tabs.jpg"
+   },
+   {
+    "id": "c1-04-basics",
+    "title": "Undo, sliders and menus",
+    "sub": "The controls you use in every workspace.",
+    "dur": 77,
+    "video": "videos/c1-04-basics.mp4",
+    "poster": "videos/c1-04-basics.jpg"
+   },
+   {
+    "id": "c1-05-files",
+    "title": "Saving, opening and exporting",
+    "sub": "Keep your work, open or delete projects, and send models to other apps.",
+    "dur": 101,
+    "video": "videos/c1-05-files.mp4",
+    "poster": "videos/c1-05-files.jpg"
+   }
+  ]
+ },
+ {
+  "id": "c2",
+  "title": "3D character from scratch",
+  "desc": "Start from a cube or a ball, add limbs, sculpt with every brush, then UVs and painting.",
+  "lessons": []
+ },
+ {
+  "id": "c3",
+  "title": "3D animation",
+  "desc": "Rig your character, pose it, keyframes, Mixamo animations, and render a short clip.",
+  "lessons": []
+ },
+ {
+  "id": "c4",
+  "title": "2D animation",
+  "desc": "Draw, connect cut-out shapes, and make them move.",
+  "lessons": []
+ }
+]

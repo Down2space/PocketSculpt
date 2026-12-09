@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PocketSculpt Tutorials</title>
+<style>
+:root{--bg:#121317;--card:#1c1e24;--line:#2c2f37;--ink:#f4f4f6;--dim:#9a9ca6;--acc:#ff6a1f}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+main{padding:calc(env(safe-area-inset-top,0px) + 22px) max(16px,env(safe-area-inset-right,0px)) 40px max(16px,env(safe-area-inset-left,0px));max-width:760px;margin:0 auto}
+h1{font-size:30px;line-height:1.05;margin:6px 0 4px;letter-spacing:-.02em}.lead{color:var(--dim);margin:0 0 18px}
+.bar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin:0 0 22px}.bar i{display:block;height:100%;background:var(--acc);width:0}
+.course{background:var(--card);border:1px solid var(--line);border-radius:18px;margin:0 0 14px;overflow:hidden}
+.course>button{all:unset;display:flex;gap:12px;align-items:center;width:100%;padding:16px;box-sizing:border-box;cursor:pointer}
+.course h2{font-size:19px;margin:0}.course p{margin:3px 0 0;color:var(--dim);font-size:14px}.cnt{margin-left:auto;color:var(--dim);font-size:13px;white-space:nowrap}
+.num{flex:none;width:40px;height:40px;border-radius:12px;background:#ff6a1f22;color:var(--acc);display:grid;place-items:center;font-weight:700}
+.lessons{border-top:1px solid var(--line)}.lesson{all:unset;display:flex;gap:12px;align-items:center;width:100%;padding:10px 14px;box-sizing:border-box;border-bottom:1px solid var(--line);cursor:pointer}
+.lesson:last-child{border-bottom:0}.lesson img{width:64px;height:88px;object-fit:cover;border-radius:10px;background:#000;flex:none}
+.lesson b{display:block;font-size:15px}.lesson small{color:var(--dim);font-size:13px}.lesson .ok{margin-left:auto;flex:none;width:26px;height:26px;border-radius:50%;border:2px solid var(--line);display:grid;place-items:center;font-size:14px}
+.lesson.done .ok{background:var(--acc);border-color:var(--acc);color:#fff}.soon{padding:14px 16px;color:var(--dim);font-size:14px;border-top:1px solid var(--line)}
+#player{position:fixed;inset:0;background:#000;display:flex;flex-direction:column}#player[hidden]{display:none}
+#player video{flex:1;min-height:0;width:100%;background:#000}
+.pbar{display:flex;gap:8px;align-items:center;padding:10px max(12px,env(safe-area-inset-left,0px)) calc(10px + env(safe-area-inset-bottom,0px));background:#0b0b0e}
+.pbar button{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:10px 14px;font:600 14px system-ui}
+.pbar .t{flex:1;min-width:0;color:var(--dim);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+</style></head><body>
+<main><h1>PocketSculpt Tutorials</h1><p class="lead">Short lessons, one tool or step at a time. Tap a lesson to watch.</p><div class="bar"><i id="prog"></i></div><div id="list"></div></main>
+<div id="player" hidden><video id="vid" controls playsinline></video><div class="pbar"><button id="close">‹ Lessons</button><span class="t" id="ptitle"></span><button id="next">Next ›</button></div></div>
+<script>
+const $ = s => document.querySelector(s); let C = [], flat = [], cur = -1, open = null;
+const done = (() => { try { return new Set(JSON.parse(localStorage.getItem('done') || '[]')); } catch (e) { return new Set(); } })();
+const saveDone = () => { try { localStorage.setItem('done', JSON.stringify([...done])); } catch (e) {} };
+try { open = localStorage.getItem('open'); } catch (e) {}
+const mins = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+function render() {
+  const L = $('#list'); L.textContent = ''; flat = []; C.forEach((c, ci) => c.lessons.forEach(l => flat.push(l)));
+  $('#prog').style.width = (flat.length ? flat.filter(l => done.has(l.id)).length / flat.length * 100 : 0) + '%';
+  C.forEach((c, ci) => {
+    const box = document.createElement('section'); box.className = 'course'; const head = document.createElement('button');
+    const n = document.createElement('span'); n.className = 'num'; n.textContent = ci + 1; const tx = document.createElement('span'); const h = document.createElement('h2'); h.textContent = c.title; const p = document.createElement('p'); p.textContent = c.desc; tx.append(h, p);
+    const cnt = document.createElement('span'); cnt.className = 'cnt'; cnt.textContent = c.lessons.length ? c.lessons.filter(l => done.has(l.id)).length + '/' + c.lessons.length : 'Soon';
+    head.append(n, tx, cnt); box.append(head);
+    const body = document.createElement('div'); body.className = 'lessons'; body.hidden = open !== c.id && !(open == null && ci === 0);
+    head.onclick = () => { open = body.hidden ? c.id : ''; try { localStorage.setItem('open', open); } catch (e) {} render(); };
+    if (!c.lessons.length) { const s = document.createElement('div'); s.className = 'soon'; s.textContent = 'Lessons for this course are being recorded. Update the app to get them.'; body.append(s); }
+    c.lessons.forEach(l => { const b = document.createElement('button'); b.className = 'lesson' + (done.has(l.id) ? ' done' : ''); const im = document.createElement('img'); im.src = l.poster; im.alt = '';
+      const t = document.createElement('span'); const bb = document.createElement('b'); bb.textContent = l.title; const sm = document.createElement('small'); sm.textContent = mins(l.dur) + ' · ' + l.sub; t.append(bb, sm);
+      const ok = document.createElement('span'); ok.className = 'ok'; ok.textContent = done.has(l.id) ? '✓' : ''; b.append(im, t, ok); b.onclick = () => play(flat.indexOf(l)); body.append(b); });
+    box.append(body); L.append(box);
+  });
+}
+function play(i) { cur = i; const l = flat[i]; if (!l) return; const v = $('#vid'); v.src = l.video; $('#ptitle').textContent = l.title; $('#player').hidden = false; $('#next').hidden = i >= flat.length - 1; v.play().catch(() => {}); }
+function closePlayer() { const v = $('#vid'); v.pause(); v.removeAttribute('src'); v.load(); $('#player').hidden = true; render(); }
+$('#vid').addEventListener('ended', () => { done.add(flat[cur].id); saveDone(); if (cur < flat.length - 1) play(cur + 1); else closePlayer(); });
+$('#vid').addEventListener('timeupdate', e => { const v = e.target; if (v.duration && v.currentTime > v.duration * 0.9 && !done.has(flat[cur].id)) { done.add(flat[cur].id); saveDone(); } });
+$('#close').onclick = closePlayer; $('#next').onclick = () => play(cur + 1);
+window.back = () => { if (!$('#player').hidden) { closePlayer(); return true; } return false; };
+fetch('courses.json').then(r => r.json()).then(j => { C = j; render(); }).catch(() => { $('#list').textContent = 'Could not load the lessons.'; });
+</script></body></html>
