@@ -2855,6 +2855,10 @@ function deleteButton(r, after) { const del = document.createElement('span'); de
 // ======================================================================================= FBX import (Blender: File → Import → FBX)
 // A character FBX (Meshy, Mixamo "with skin") opens with its mesh, skeleton, weights, textures and every animation.
 // An animation-only FBX (Mixamo "without skin") is put onto the character you already have, matched by bone name.
+// Mixamo / common rig names → PocketSculpt's rig template names (character's left = _L)
+const RIG_ALIAS = { hips: 'hips', pelvis: 'hips', spine: 'spine', spine01: 'spine', spine2: 'chest', spine02: 'chest', chest: 'chest', upperchest: 'chest', neck: 'neck', head: 'head', headtop_end: 'head_end', headtopend: 'head_end' };
+for (const [side, S] of [['left', '_l'], ['right', '_r']]) Object.assign(RIG_ALIAS, { [side + 'shoulder']: 'shoulder' + S, [side + 'arm']: 'upperarm' + S, [side + 'upperarm']: 'upperarm' + S, [side + 'forearm']: 'forearm' + S, [side + 'lowerarm']: 'forearm' + S, [side + 'hand']: 'hand' + S, [side + 'upleg']: 'thigh' + S, [side + 'upperleg']: 'thigh' + S, [side + 'thigh']: 'thigh' + S, [side + 'leg']: 'shin' + S, [side + 'lowerleg']: 'shin' + S, [side + 'calf']: 'shin' + S, [side + 'foot']: 'foot' + S, [side + 'toebase']: 'toe' + S, [side + 'toe']: 'toe' + S });
+const rigKey = n => { const k = boneKey(n); return RIG_ALIAS[k] || RIG_ALIAS[k.replace(/_/g, '')] || k; };
 const boneKey = n => String(n || '').replace(/^.*[:|]/, '').replace(/^mixamorig_?/i, '').replace(/[.:\/\[\]\s]/g, '_').toLowerCase();
 function fbxFixMaterials(root) { // FBX gives Phong/Lambert; the app works with Standard (Blender's Principled)
   root.traverse(o => { if (!o.isMesh) return; const fix = m => { if (!m || m.isMeshStandardMaterial) return m; const s = new T.MeshStandardMaterial({ color: m.color ? m.color.clone() : 0xffffff, map: m.map || null, normalMap: m.normalMap || null, transparent: !!m.transparent, opacity: m.opacity ?? 1, roughness: 0.6, metalness: 0, vertexColors: !!m.vertexColors, side: m.side }); s.name = m.name; return s; };
@@ -2863,12 +2867,12 @@ function fbxFixMaterials(root) { // FBX gives Phong/Lambert; the app works with 
 // Sample a clip on its own skeleton and turn it into PocketSculpt channels: each bone gets the world rotation change from its rest pose,
 // expressed in the app's bones (which rest with no rotation), so the motion looks the same on the imported or the existing body.
 function fbxClipToChannels(root, clip, fbxBones, map, scale, restWorld) {
-  const mixer = new T.AnimationMixer(root), act = mixer.clipAction(clip); act.play();
+  const mixer = new T.AnimationMixer(root), act = mixer.clipAction(clip); act.setLoop(T.LoopOnce, 1); act.clampWhenFinished = true; act.play(); // the last frame stays the last pose, not a jump back to the first
   const nf = Math.max(1, Math.round(clip.duration * 24)), ch = new Map(), keys = (p) => { let c = ch.get(p); if (!c) ch.set(p, c = { keys: [] }); return c.keys; };
   const qW = new T.Quaternion(), d = [], tmp = new T.Quaternion(), pos = new T.Vector3(), root0 = map.find(m => m.appParent < 0);
   for (let f = 0; f <= nf; f++) {
-    mixer.setTime(Math.min(clip.duration, f / 24)); root.updateMatrixWorld(true);
-    for (const m of map) { fbxBones[m.fbx].getWorldQuaternion(qW); d[m.app] = qW.clone().multiply(restWorld[m.fbx].q.clone().invert()); }
+    mixer.setTime(Math.min(clip.duration - 1e-4, f / 24)); root.updateMatrixWorld(true);
+    for (const m of map) { fbxBones[m.fbx].getWorldQuaternion(qW); d[m.app] = qW.clone().multiply(restWorld[m.fbx].q.clone().invert()).multiply(m.rc || new T.Quaternion()); }
     for (const m of map) { const q = m.appParent >= 0 && d[m.appParent] ? tmp.copy(d[m.appParent]).invert().multiply(d[m.app]) : tmp.copy(d[m.app]); q.normalize();
       const prev = keys(chPath(m.name, 'q', 0)).length ? keys(chPath(m.name, 'q', 0)).at(-1).v * q.w + keys(chPath(m.name, 'q', 1)).at(-1).v * q.x + keys(chPath(m.name, 'q', 2)).at(-1).v * q.y + keys(chPath(m.name, 'q', 3)).at(-1).v * q.z : 1;
       const sg = prev < 0 ? -1 : 1; [q.w, q.x, q.y, q.z].forEach((v, k) => keys(chPath(m.name, 'q', k)).push({ f, v: v * sg, ip: 'linear', ht: 'vector', hl: [-1, 0], hr: [1, 0] })); }
@@ -2879,10 +2883,16 @@ function fbxClipToChannels(root, clip, fbxBones, map, scale, restWorld) {
 }
 function fbxRestWorld(bones) { return bones.map(b => { b.updateMatrixWorld(true); return { q: b.getWorldQuaternion(new T.Quaternion()), p: b.getWorldPosition(new T.Vector3()) }; }); }
 function fbxApplyClips(root, clips, fbxBones, restWorld, scale, name) {
-  const appIdx = new Map(M.bones.map((b, i) => [boneKey(b.name), i])), map = [];
-  fbxBones.forEach((b, i) => { const a = appIdx.get(boneKey(b.name)); if (a !== undefined) map.push({ fbx: i, app: a, name: M.bones[a].name }); });
+  const appIdx = new Map(M.bones.map((b, i) => [rigKey(b.name), i])), map = [], used = new Set();
+  fbxBones.forEach((b, i) => { const a = appIdx.get(rigKey(b.name)); if (a !== undefined && !used.has(a)) { used.add(a); map.push({ fbx: i, app: a, name: M.bones[a].name }); } });
   if (!map.length) return 0;
   const mapped = new Set(map.map(m => m.app)); map.forEach(m => { let p = M.joints[m.app].parent; while (p >= 0 && !mapped.has(p)) p = M.joints[p].parent; m.appParent = p; });
+  // rest-pose correction: a T-pose animation on an A-pose body — each bone points the way the source bone points, not just turns by the same amount
+  const byApp = new Map(map.map(m => [m.app, m])), kids = a => map.filter(c => c.appParent === a);
+  const prefer = m => { const ks = kids(m.app); if (!ks.length) return null; const nm = M.bones[m.app].name.toLowerCase(), want = { hips: 'spine', spine: 'chest', chest: 'neck', neck: 'head', head: 'head_end' }[rigKey(nm)]; return ks.find(c => rigKey(M.bones[c.app].name) === want) || (ks.length === 1 ? ks[0] : null); };
+  for (const m of map) { const c = prefer(m); m.rc = new T.Quaternion(); if (!c) continue;
+    const da = M.joints[c.app].p.clone().sub(M.joints[m.app].p), df = restWorld[c.fbx].p.clone().sub(restWorld[m.fbx].p); if (da.lengthSq() < 1e-12 || df.lengthSq() < 1e-12) continue; m.rc.setFromUnitVectors(da.normalize(), df.normalize()); }
+  for (const m of map) if (!prefer(m) && m.appParent >= 0 && byApp.get(m.appParent)) m.rc.copy(byApp.get(m.appParent).rc); // hands, feet, head follow their parent's alignment
   const before = nlaSnap ? nlaSnap() : null; let first = null;
   clips.forEach((clip, i) => { const { ch, frames } = fbxClipToChannels(root, clip, fbxBones, map, scale, restWorld), nm = (clip.name && clip.name !== 'mixamo.com' ? clip.name : name) + (clips.length > 1 && !clip.name ? ' ' + (i + 1) : '');
     A.actions.push({ name: nm, ch: cloneCh(ch) }); if (!first) first = { ch, frames, nm }; });
@@ -2890,14 +2900,22 @@ function fbxApplyClips(root, clips, fbxBones, restWorld, scale, name) {
   if (before && typeof nlaCommit === 'function') try { nlaCommit(before, 'Imported animation'); } catch (e) {}
   return map.length;
 }
-async function importFbx(buf, name) {
+let FBX_ANIM_ONLY = false;
+async function importFbx(buf, name, opts = {}) {
   const root = new T.FBXLoader().parse(buf, ''); fbxFixMaterials(root); root.updateMatrixWorld(true);
   const clips = root.animations || []; let skin = null, bones = []; root.traverse(o => { if (o.isSkinnedMesh && (!skin || o.geometry.attributes.position.count > skin.geometry.attributes.position.count)) skin = o; if (o.isBone) bones.push(o); });
   // pose the file at its rest (bind) pose before reading anything
   if (skin) { skin.skeleton.pose(); root.updateMatrixWorld(true); bones = skin.skeleton.bones; }
   const restWorld = fbxRestWorld(bones);
   let hasMesh = false; root.traverse(o => { if (o.isMesh) hasMesh = true; });
-  if (!hasMesh) { // animation only: put it on the current character
+  const animOnly = opts.animOnly ?? FBX_ANIM_ONLY; FBX_ANIM_ONLY = false;
+  if (hasMesh && clips.length && M && M.bones && !animOnly && opts.ask !== false) { // a Mixamo download "with skin" while your own character is open: ask what to do
+    openPanel('Open ' + name + '.fbx', sec => sec('This file has a body and ' + clips.length + ' animation' + (clips.length > 1 ? 's' : '')).append(
+      chip('Put the animation on my character', () => { closeSheet(); importFbx(buf, name, { animOnly: true }); }, { acc: true }),
+      chip('Open it as a new model', () => { closeSheet(); importFbx(buf, name, { ask: false }); }),
+      note('Your character keeps its own body and rig; the motion is matched bone by bone (Mixamo names work), even from a T-pose to an A-pose.'))); return;
+  }
+  if (!hasMesh || animOnly) { // animation only: put it on the current character
     if (!clips.length) { toast('That FBX has no mesh and no animation.'); return; }
     if (!M || !M.bones) { toast('This FBX only has animation. Open or rig a character first, then import it again.'); return; }
     const hipsF = bones.find(b => /hips|pelvis/i.test(b.name)) || bones[0], hipsA = M.joints.findIndex(j => /hips|pelvis/i.test(j.name));
@@ -3083,7 +3101,7 @@ function buildStrip() {
       chip('Clear', () => { if (!M || !M.joints.length) return; const b = jointsSnapshot(); M.joints = []; selJoint = -1; if (M.bones) unbind(); pushUndo(jointEntry(b)); dirty(); }));
     newRow().append(note('Tap the body to add a joint inside it (child of the selected one). Drag joints to move them. Template fits a skeleton to this base.'));
   } else if (mode === 'pose') {
-    add(chip('Timeline', () => { A.view = 'timeline'; buildStrip(); }, { on: () => A.view === 'timeline' }), chip('Dope Sheet', () => { A.view = 'dope'; buildStrip(); }, { on: () => A.view === 'dope' }), chip('Graph', () => { A.view = 'graph'; buildStrip(); }, { on: () => A.view === 'graph' }), chip('NLA', () => { A.view = 'nla'; buildStrip(); }, { on: () => A.view === 'nla' }),
+    add(chip('Timeline', () => { A.view = 'timeline'; buildStrip(); }, { on: () => A.view === 'timeline' }), chip('Dope Sheet', () => { A.view = 'dope'; buildStrip(); }, { on: () => A.view === 'dope' }), chip('Graph', () => { A.view = 'graph'; buildStrip(); }, { on: () => A.view === 'graph' }), chip('NLA', () => { A.view = 'nla'; buildStrip(); }, { on: () => A.view === 'nla' }), chip('Import Mixamo…', () => { FBX_ANIM_ONLY = true; $('#file').click(); }),
       chip('Auto key', () => { A.auto = !A.auto; }, { on: () => A.auto }), chip('Auto IK', () => { S.ik = !S.ik; saveSettings(); buildStrip(); }, { on: () => S.ik }));
     if (S.ik) add(chip('Chain', () => { S.ikChain = S.ikChain % 4 + 1; saveSettings(); }, { label: () => 'Chain ' + S.ikChain }));
     add(chip('IK constraints', ikPanel, { on: () => !!(M && M.ik && M.ik.length) }));
@@ -3968,7 +3986,7 @@ function objectMenu() { const o = activeSlot(); openPanel('Object · ' + (o ? o.
 function viewMenu() { openPanel('View', sec => { sec('Frame').append(chip('Frame all', () => { closeSheet(); frameAll(); }), chip('Frame active', () => { closeSheet(); const b = new T.Box3().setFromBufferAttribute(M.geo.attributes.position), r = b.getSize(new T.Vector3()).length() / 2; b.getCenter(CAM.pivot); CAM.dist = Math.max(0.2, r * 2.6); applyCam(); }));
   sec('Viewpoint (numpad)').append(...Object.keys(VIEWS).map(v => chip(v, () => { CAM.yaw = VIEWS[v][0]; CAM.pitch = VIEWS[v][1]; applyCam(); }))); }); }
 function fileMenu() { openPanel('File', sec => { sec('Project').append(chip('New', () => { closeSheet(); showSplash(); }), chip('Save', () => { closeSheet(); save(false); }, { acc: true }), chip('Open…', () => { closeSheet(); openSheet(); }));
-  sec('Import / export').append(chip('Import GLB / FBX…', () => { closeSheet(); $('#file').click(); }), chip('Export GLB · whole scene', () => { closeSheet(); exportSceneGlb(); }, { enabled: () => !!M }), chip('Export GLB · active object', () => { closeSheet(); exportGlb(); }, { enabled: () => !!M }),
+  sec('Import / export').append(chip('Import GLB / FBX…', () => { closeSheet(); $('#file').click(); }), chip('Import animation (Mixamo FBX)…', () => { closeSheet(); if (!M || !M.bones) { toast('Open or rig a character first, then import the animation.'); return; } FBX_ANIM_ONLY = true; $('#file').click(); }), chip('Export GLB · whole scene', () => { closeSheet(); exportSceneGlb(); }, { enabled: () => !!M }), chip('Export GLB · active object', () => { closeSheet(); exportGlb(); }, { enabled: () => !!M }),
     note('Whole scene: every visible object with its rig and animation, hair as strands, scattered objects as meshes, baked cloth and rigid bodies as animation. Opens in Blender, Unity, Godot and three.js.')); }); }
 function objectStripUI(add) {
   add(chip('Outliner', outlinerPanel, { acc: true, label: () => 'Outliner · ' + SCN.objs.length }), chip('Add', addObjectPanel));
