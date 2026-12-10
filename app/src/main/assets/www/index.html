@@ -2870,6 +2870,7 @@ async function openProject(id) {
     projectId = rec.id; projectName = rec.name; const list = d.objects || [d];
     list.forEach((od, i) => { SCN.adding = i > 0 ? 'load' : false; loadOneObject(od, od.objName || rec.name); }); SCN.adding = false;
     if (d.objects) objRestoreMeta(d);
+    if (!TABS.some(([k]) => k === mode)) setMode('sculpt'); // came from the 2D workspace
     if (d.render) { renderLoad(d.render); if (mode === 'render') { renderExit(); renderEnter(); buildStrip(); } }
     placeFloor();
     if (d.view) { CAM.pivot.fromArray(d.view.pivot); CAM.dist = d.view.dist; CAM.yaw = d.view.yaw; CAM.pitch = d.view.pitch; applyCam(); }
@@ -2887,11 +2888,10 @@ async function openSheet() {
   if (!list.length) { const p = document.createElement('p'); p.className = 'note'; p.textContent = 'No saved projects yet. Tap Save to keep your work.'; L.append(p); }
   for (const r of list) {
     const b = document.createElement('div'); b.className = 'item' + (r.id === projectId ? ' on' : ''); b.setAttribute('role', 'button');
-    const name = document.createElement('span'); name.textContent = r.name;
+    const name = document.createElement('span'); name.textContent = r.name; name.style.cssText = 'overflow-wrap:anywhere;white-space:normal';
     const when = document.createElement('small'); when.textContent = new Date(r.savedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-    const del = deleteButton(r, () => openSheet());
-    const right = document.createElement('span'); right.style.display = 'flex'; right.style.gap = '10px'; right.style.alignItems = 'center'; right.append(when, del);
-    b.append(name, right); b.onclick = async () => { closeSheet(); if (await openProject(r.id)) toast(`Opened “${r.name}”.`); };
+    const del = deleteButton(r, () => openSheet()), meta = document.createElement('span'); meta.className = 'meta'; meta.append(name, when);
+    b.style.cssText = 'display:flex;align-items:center;gap:10px'; b.append(meta, del); b.onclick = async () => { closeSheet(); if (await openProject(r.id)) toast(`Opened “${r.name}”.`); };
     L.append(b);
   }
   $('#app').append(sh); sh.querySelector('#closeSheet').onclick = closeSheet;
@@ -3226,7 +3226,8 @@ function importScene(root, name) {
   const b = new T.Box3().setFromBufferAttribute(geo.attributes.position), h = b.max.y - b.min.y;
   if (h > 50 || h < 0.05) { const s = 2 / h; geo.scale(s, s, s); joints.forEach(j => j.p.multiplyScalar(s)); toast('Scaled to fit.'); }
   projectId = null; projectName = name;
-  setModel(geo, mats, joints, weights, name); frameModel(); markDirty(); setTimeout(() => offerDecimate(name), 900);
+  if (typeof WS !== 'undefined' && WS === '2d') enter3D(); // a model opened from the 2D workspace goes to 3D
+  setModel(geo, mats, joints, weights, name); if (!TABS.some(([k]) => k === mode)) setMode('sculpt'); frameModel(); markDirty(); setTimeout(() => offerDecimate(name), 900);
   toast(`Imported ${name}: ${geo.attributes.position.count.toLocaleString()} vertices` + (joints.length ? `, ${joints.length} bones` + (weights ? ' with weights' : '') : '') + '.');
 }
 let downloads = null; try { window.claude?.use?.('downloads').then(d => downloads = d).catch(() => {}); } catch (e) {}
@@ -5568,7 +5569,7 @@ function drawTimeline2() {
 
 // ---- workspace switching, projects, export
 function enter2D() { WS = '2d'; $('#view').hidden = true; ringEl.style.display = 'none'; gpCanvas.hidden = false; renderTabs(); gpResize(); gpFit(); setMode('gdraw'); }
-function enter3D() { if (WS === '3d') return; WS = '3d'; gpCanvas.hidden = true; $('#view').hidden = false; GP.playing = false; renderTabs(); resize(); }
+function enter3D() { if (WS === '3d') return; WS = '3d'; gpCanvas.hidden = true; $('#view').hidden = false; ringEl.style.display = ''; GP.playing = false; if (!TABS.some(([k]) => k === mode)) mode = 'sculpt'; renderTabs(); resize(); }
 function gpNew(kind) {
   GP.layers = []; GP.frame = 1; GP.start = 1; GP.end = 48; GP.fps = 24; GP.mats = GP_MATS.map(([name, stroke, fill]) => ({ name, stroke, fill })); GP.mat = 0; GP.bg = '#f4f1ea';
   if (kind === 'cutout') cutoutStarter(); else { GP.layers.push(newLayer('Color'), newLayer('Lines')); GP.active = 1; }
