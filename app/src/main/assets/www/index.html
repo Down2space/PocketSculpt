@@ -1730,7 +1730,7 @@ function pDab(c, r) {
 }
 function pDabSym(c, r) { pDab(c, r); for (const X of symXforms(S.pMirror && !(M.mirrorOK && !S.dyntopo))) { const q = X.p(c); if (!near(q, c, r)) pDab(q, r); } }
 function fillColor() { if (!M) return; const before = M.wCol.slice(), c = colorLinear(S.color); for (let w = 0; w < M.topo.nw; w++) { M.wCol[w * 3] = c[0]; M.wCol[w * 3 + 1] = c[1]; M.wCol[w * 3 + 2] = c[2]; } writeColorsAll(); pushUndo(colorEntry(before)); }
-function setMaterialKind(kind) { if (!M) return; const old = Array.isArray(M.mat) ? M.mat : [M.mat]; const mats = old.map(m => makeMat(kind, m)); M.mat = mats.length === 1 ? mats[0] : mats; M.mesh.material = M.mat; if (M.skinned) M.skinned.material = M.mat; M.matKind = kind; dirty(); markDirty();  if (M.tex) texApplyToMats(); }
+function setMaterialKind(kind) { if (!M) return; const old = Array.isArray(M.mat) ? M.mat : [M.mat]; const mats = old.map(m => makeMat(kind, m)); M.mat = mats.length === 1 ? mats[0] : mats; M.mesh.material = M.mat; if (M.skinned) M.skinned.material = M.mat; M.matKind = kind; dirty(); markDirty();  if (M.tex) texApplyToMats(); else if (M.nrm) nrmApply(); }
 const paintTool = {
   cursor: ray => sculptHit(ray),
   begin(ray, r) {
@@ -2825,7 +2825,7 @@ function capture() {
   if (g.attributes.uv) data.uv = g.attributes.uv.array.slice();
   const prevColor = W ? W.prevColor : g.attributes.color; if (prevColor) data.color = prevColor.array.slice();
   data.matKind = M.matKind === 'imported' ? 'clay' : M.matKind; data.flat = !!M.flat; if (M.poly) data.poly = M.poly; if (M.polyCage) data.polyCage = M.polyCage;
-  data.anim = animSave(); data.render = renderSave(); { const ph = physSave(); if (ph) data.phys = ph; } { const ps = psysSave(); if (ps) data.psys = ps; } if (M.tex) data.tex = { size: M.tex.size, px: M.tex.data.data.slice() }; if (M.seams && M.seams.size) data.seams = [...M.seams]; if (M.uvMethod) data.uvMethod = M.uvMethod; if (M.ik && M.ik.length) data.ik = M.ik;
+  data.anim = animSave(); data.render = renderSave(); { const ph = physSave(); if (ph) data.phys = ph; } { const ps = psysSave(); if (ps) data.psys = ps; } if (M.tex) data.tex = { size: M.tex.size, px: M.tex.data.data.slice() }; if (M.nrm) data.nrm = { size: M.nrm.size, png: M.nrm.cv.toDataURL('image/png') }; if (M.seams && M.seams.size) data.seams = [...M.seams]; if (M.uvMethod) data.uvMethod = M.uvMethod; if (M.ik && M.ik.length) data.ik = M.ik;
   if (M.shapes && M.shapes.length) { const ed = M.shapeEditing >= 0 && M.shapeBase, t = M.topo;
     if (ed) for (let v = 0; v < t.n; v++) { const w = t.vToW[v]; data.position[v * 3] = M.shapeBase[w * 3]; data.position[v * 3 + 1] = M.shapeBase[w * 3 + 1]; data.position[v * 3 + 2] = M.shapeBase[w * 3 + 2]; }
     data.shapes = M.shapes.map((sh, i) => ({ name: sh.name, value: sh.value, d: ed && i === M.shapeEditing ? t.wPos.map((x, k) => x - M.shapeBase[k]) : sh.d.slice() })); }
@@ -2860,6 +2860,7 @@ function loadOneObject(d, name) {
     if (d.phys) physLoad(d.phys);
     if (d.seams) M.seams = new Set(d.seams); if (d.uvMethod) M.uvMethod = d.uvMethod;
     if (d.tex && d.tex.px && d.tex.px.length === d.tex.size * d.tex.size * 4) { texCreate(d.tex.size, false); M.tex.data.data.set(d.tex.px); texFlush(0, 0, d.tex.size, d.tex.size); texApplyToMats(); }
+    if (d.nrm && d.nrm.png) { const Mo = M, img = new Image(); img.onload = () => { const cv = document.createElement('canvas'); cv.width = cv.height = d.nrm.size; cv.getContext('2d').drawImage(img, 0, 0); const keep = M; M = Mo; nrmSet({ size: d.nrm.size, cv }); M = keep; }; img.src = d.nrm.png; }
 }
 async function openProject(id) {
   try {
@@ -2904,6 +2905,96 @@ function deleteButton(r, after) { const del = document.createElement('span'); de
   return del; }
 
 // ======================================================================================= GLB import / export
+// ======================================================================================= Bake normal map (Blender: Bake → Normal, Selected to Active)
+// The detailed mesh is drawn into the low mesh's UV layout on the GPU: every detailed vertex is pinned to the closest spot on the
+// low surface (its UV and its tangent frame), and each pixel stores the detailed normal relative to the low surface. Lit with that
+// map, the low mesh shades like the detailed one — wrinkles, pores and creases come back without the triangles.
+function hiSnapshot() { const t = M.topo; return { nw: t.nw, P: t.wPos.slice(), N: t.wNrm.slice(), tris: t.tris.slice() }; }
+function lowFrames() { // per render triangle: UVs, tangent and bitangent from the UV gradient; per render vertex: normal
+  const g = M.geo, I = g.index.array, P = g.attributes.position.array, UV = g.attributes.uv.array, nt = I.length / 3, TB = new Float32Array(nt * 6);
+  for (let k = 0; k < nt; k++) { const a = I[k * 3], b = I[k * 3 + 1], c = I[k * 3 + 2], e1 = [P[b * 3] - P[a * 3], P[b * 3 + 1] - P[a * 3 + 1], P[b * 3 + 2] - P[a * 3 + 2]], e2 = [P[c * 3] - P[a * 3], P[c * 3 + 1] - P[a * 3 + 1], P[c * 3 + 2] - P[a * 3 + 2]];
+    const du1 = UV[b * 2] - UV[a * 2], dv1 = UV[b * 2 + 1] - UV[a * 2 + 1], du2 = UV[c * 2] - UV[a * 2], dv2 = UV[c * 2 + 1] - UV[a * 2 + 1], r = du1 * dv2 - du2 * dv1, f = Math.abs(r) < 1e-14 ? 0 : 1 / r;
+    for (let i = 0; i < 3; i++) { TB[k * 6 + i] = (e1[i] * dv2 - e2[i] * dv1) * f; TB[k * 6 + 3 + i] = (e2[i] * du1 - e1[i] * du2) * f; } }
+  // UV islands: triangles sharing a render vertex (vertices are split along UV seams)
+  const par = new Int32Array(nt), vt = new Int32Array(g.attributes.position.count).fill(-1); for (let k = 0; k < nt; k++) par[k] = k; const f = x => { while (par[x] !== x) { par[x] = par[par[x]]; x = par[x]; } return x; };
+  for (let k = 0; k < nt; k++) for (let e = 0; e < 3; e++) { const v = I[k * 3 + e]; if (vt[v] < 0) vt[v] = k; else { const ra = f(k), rb = f(vt[v]); if (ra !== rb) par[ra] = rb; } }
+  const isl = new Int32Array(nt); for (let k = 0; k < nt; k++) isl[k] = f(k);
+  return { I, P, UV, N: g.attributes.normal.array, nt, TB, isl };
+}
+function closestOnTri(px, py, pz, P, a, b, c, out) { // closest point (barycentrics in out[0..2]) and squared distance
+  const ax = P[a * 3], ay = P[a * 3 + 1], az = P[a * 3 + 2], abx = P[b * 3] - ax, aby = P[b * 3 + 1] - ay, abz = P[b * 3 + 2] - az, acx = P[c * 3] - ax, acy = P[c * 3 + 1] - ay, acz = P[c * 3 + 2] - az, apx = px - ax, apy = py - ay, apz = pz - az;
+  const d1 = abx * apx + aby * apy + abz * apz, d2 = acx * apx + acy * apy + acz * apz; let u, v, w;
+  if (d1 <= 0 && d2 <= 0) { u = 1; v = 0; w = 0; } else { const bpx = px - P[b * 3], bpy = py - P[b * 3 + 1], bpz = pz - P[b * 3 + 2], d3 = abx * bpx + aby * bpy + abz * bpz, d4 = acx * bpx + acy * bpy + acz * bpz;
+    if (d3 >= 0 && d4 <= d3) { u = 0; v = 1; w = 0; } else { const vc = d1 * d4 - d3 * d2; if (vc <= 0 && d1 >= 0 && d3 <= 0) { const t = d1 / (d1 - d3); u = 1 - t; v = t; w = 0; } else {
+      const cpx = px - P[c * 3], cpy = py - P[c * 3 + 1], cpz = pz - P[c * 3 + 2], d5 = abx * cpx + aby * cpy + abz * cpz, d6 = acx * cpx + acy * cpy + acz * cpz;
+      if (d6 >= 0 && d5 <= d6) { u = 0; v = 0; w = 1; } else { const vb = d5 * d2 - d1 * d6; if (vb <= 0 && d2 >= 0 && d6 <= 0) { const t = d2 / (d2 - d6); u = 1 - t; v = 0; w = t; } else {
+        const va = d3 * d6 - d5 * d4; if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const t = (d4 - d3) / ((d4 - d3) + (d5 - d6)); u = 0; v = 1 - t; w = t; } else { const dn = 1 / (va + vb + vc); v = vb * dn; w = vc * dn; u = 1 - v - w; } } } } } }
+  out[0] = u; out[1] = v; out[2] = w; const qx = ax + abx * v + acx * w - px, qy = ay + aby * v + acy * w - py, qz = az + abz * v + acz * w - pz; return qx * qx + qy * qy + qz * qz;
+}
+async function bakeNormalMap(hi, size, progress = () => {}) {
+  if (!M.geo.attributes.uv) return false; const L = lowFrames(), { I, P, UV, N, nt, TB, isl } = L;
+  // grid of low triangles
+  let ae = 0; for (let k = 0; k < nt; k++) { const a = I[k * 3], b = I[k * 3 + 1]; ae += Math.hypot(P[b * 3] - P[a * 3], P[b * 3 + 1] - P[a * 3 + 1], P[b * 3 + 2] - P[a * 3 + 2]); } ae /= Math.max(1, nt);
+  const cell = ae * 1.5, key = (x, y, z) => (x * 73856093) ^ (y * 19349663) ^ (z * 83492791), G = new Map();
+  for (let k = 0; k < nt; k++) { const a = I[k * 3] * 3, b = I[k * 3 + 1] * 3, c = I[k * 3 + 2] * 3, lo = [0, 1, 2].map(i => Math.floor(Math.min(P[a + i], P[b + i], P[c + i]) / cell)), hiC = [0, 1, 2].map(i => Math.floor(Math.max(P[a + i], P[b + i], P[c + i]) / cell));
+    for (let x = lo[0]; x <= hiC[0]; x++) for (let y = lo[1]; y <= hiC[1]; y++) for (let z = lo[2]; z <= hiC[2]; z++) { const kk = key(x, y, z); let l = G.get(kk); if (!l) G.set(kk, l = []); l.push(k); } }
+  // pin every detailed vertex to the low surface
+  const n = hi.nw, aUV = new Float32Array(n * 2), aT = new Float32Array(n * 3), aB = new Float32Array(n * 3), aN = new Float32Array(n * 3), aI = new Int32Array(n).fill(-1), bc = [0, 0, 0], best = [0, 0, 0], seen = new Set();
+  for (let v = 0; v < n; v++) { const px = hi.P[v * 3], py = hi.P[v * 3 + 1], pz = hi.P[v * 3 + 2], hx = hi.N[v * 3], hy = hi.N[v * 3 + 1], hz = hi.N[v * 3 + 2], cx = Math.floor(px / cell), cy = Math.floor(py / cell), cz = Math.floor(pz / cell); let bk = -1, bs = Infinity;
+    for (let r = 1; r <= 2 && bk < 0; r++) { seen.clear(); for (let x = -r; x <= r; x++) for (let y = -r; y <= r; y++) for (let z = -r; z <= r; z++) { const l = G.get(key(cx + x, cy + y, cz + z)); if (!l) continue; for (const k of l) { if (seen.has(k)) continue; seen.add(k);
+      const a = I[k * 3], b = I[k * 3 + 1], c = I[k * 3 + 2], d = closestOnTri(px, py, pz, P, a, b, c, bc); const nx = N[a * 3] * bc[0] + N[b * 3] * bc[1] + N[c * 3] * bc[2], ny = N[a * 3 + 1] * bc[0] + N[b * 3 + 1] * bc[1] + N[c * 3 + 1] * bc[2], nz = N[a * 3 + 2] * bc[0] + N[b * 3 + 2] * bc[1] + N[c * 3 + 2] * bc[2];
+      const s = d * (nx * hx + ny * hy + nz * hz < 0 ? 16 : 1); if (s < bs) { bs = s; bk = k; best[0] = bc[0]; best[1] = bc[1]; best[2] = bc[2]; } } } }
+    if (bk < 0) continue; const a = I[bk * 3], b = I[bk * 3 + 1], c = I[bk * 3 + 2]; aI[v] = bk;
+    aUV[v * 2] = UV[a * 2] * best[0] + UV[b * 2] * best[1] + UV[c * 2] * best[2]; aUV[v * 2 + 1] = UV[a * 2 + 1] * best[0] + UV[b * 2 + 1] * best[1] + UV[c * 2 + 1] * best[2];
+    for (let i = 0; i < 3; i++) { aN[v * 3 + i] = N[a * 3 + i] * best[0] + N[b * 3 + i] * best[1] + N[c * 3 + i] * best[2]; aT[v * 3 + i] = TB[bk * 6 + i]; aB[v * 3 + i] = TB[bk * 6 + 3 + i]; }
+    if ((v & 16383) === 0) { progress(0.75 * v / n); await tick(); } }
+  // detailed triangles whose corners landed on one UV island
+  // a detailed triangle across a UV seam is drawn once per island it touches, its other corners carried onto that island's plane — the seam stays filled
+  const idx = [], ex = { uv: [], t: [], b: [], n: [], h: [] }, bcu = [0, 0, 0];
+  const planeUV = (k, x) => { const a = I[k * 3], b = I[k * 3 + 1], c = I[k * 3 + 2], px = hi.P[x * 3], py = hi.P[x * 3 + 1], pz = hi.P[x * 3 + 2]; // unclamped barycentrics of x on triangle k's plane
+    const e1x = P[b * 3] - P[a * 3], e1y = P[b * 3 + 1] - P[a * 3 + 1], e1z = P[b * 3 + 2] - P[a * 3 + 2], e2x = P[c * 3] - P[a * 3], e2y = P[c * 3 + 1] - P[a * 3 + 1], e2z = P[c * 3 + 2] - P[a * 3 + 2], qx = px - P[a * 3], qy = py - P[a * 3 + 1], qz = pz - P[a * 3 + 2];
+    const d00 = e1x * e1x + e1y * e1y + e1z * e1z, d01 = e1x * e2x + e1y * e2y + e1z * e2z, d11 = e2x * e2x + e2y * e2y + e2z * e2z, d20 = qx * e1x + qy * e1y + qz * e1z, d21 = qx * e2x + qy * e2y + qz * e2z, dn = d00 * d11 - d01 * d01 || 1e-30;
+    const v = (d11 * d20 - d01 * d21) / dn, w = (d00 * d21 - d01 * d20) / dn, u = 1 - v - w; return [UV[a * 2] * u + UV[b * 2] * v + UV[c * 2] * w, UV[a * 2 + 1] * u + UV[b * 2 + 1] * v + UV[c * 2 + 1] * w]; };
+  for (let k = 0; k < hi.tris.length; k += 3) { const tri = [hi.tris[k], hi.tris[k + 1], hi.tris[k + 2]]; if (aI[tri[0]] < 0 || aI[tri[1]] < 0 || aI[tri[2]] < 0) continue; const ia = isl[aI[tri[0]]];
+    if (isl[aI[tri[1]]] === ia && isl[aI[tri[2]]] === ia) { idx.push(tri[0], tri[1], tri[2]); continue; }
+    for (const I0 of new Set(tri.map(x => isl[aI[x]]))) { const ref = aI[tri.find(x => isl[aI[x]] === I0)];
+      for (const x of tri) { const own = isl[aI[x]] === I0, uv = own ? [aUV[x * 2], aUV[x * 2 + 1]] : planeUV(ref, x), kk = own ? aI[x] : ref; ex.uv.push(uv[0], uv[1]); for (let i = 0; i < 3; i++) { ex.t.push(TB[kk * 6 + i]); ex.b.push(TB[kk * 6 + 3 + i]); ex.n.push(aN[x * 3 + i]); ex.h.push(hi.N[x * 3 + i]); } } } }
+  progress(0.8); await tick();
+  // GPU pass: low mesh first (flat "no change" normal under everything), then the detailed normals
+  const rt = new T.WebGLRenderTarget(size, size, { depthBuffer: false }), sc = new T.Scene(), cam = new T.OrthographicCamera(-1, 1, 1, -1, -1, 1);
+  const vsh = 'attribute vec2 bUV; attribute vec3 bT; attribute vec3 bB; attribute vec3 bN; attribute vec3 hN; varying vec3 vT; varying vec3 vB; varying vec3 vN; varying vec3 vH; void main(){ vT=bT; vB=bB; vN=bN; vH=hN; gl_Position=vec4(bUV*2.0-1.0,0.0,1.0); }';
+  const fsh = 'varying vec3 vT; varying vec3 vB; varying vec3 vN; varying vec3 vH; void main(){ vec3 N=normalize(vN); vec3 T=vT-N*dot(N,vT); T=length(T)>1e-8?normalize(T):vec3(1,0,0); vec3 B=vB-N*dot(N,vB); B=length(B)>1e-8?normalize(B):cross(N,T); vec3 h=normalize(vH); vec3 t=normalize(vec3(dot(h,T),dot(h,B),dot(h,N))); if(t.z<0.05){ t.z=0.05; t=normalize(t);} gl_FragColor=vec4(t*0.5+0.5,1.0); }';
+  const base = new T.BufferGeometry(), nv = UV.length / 2, z3 = new Float32Array(nv * 3); base.setAttribute('position', new T.BufferAttribute(new Float32Array(nv * 3), 3)); base.setAttribute('bUV', new T.BufferAttribute(UV, 2));
+  for (const k of ['bT', 'bB', 'bN']) base.setAttribute(k, new T.BufferAttribute(z3, 3)); base.setIndex(new T.BufferAttribute(I, 1));
+  const baseMat = new T.ShaderMaterial({ vertexShader: 'attribute vec2 bUV; void main(){ gl_Position=vec4(bUV*2.0-1.0,0.0,1.0); }', fragmentShader: 'void main(){ gl_FragColor=vec4(0.5,0.5,1.0,1.0); }', side: T.DoubleSide, depthTest: false, depthWrite: false });
+  const hg = new T.BufferGeometry(); hg.setAttribute('position', new T.BufferAttribute(new Float32Array(n * 3), 3)); hg.setAttribute('bUV', new T.BufferAttribute(aUV, 2)); hg.setAttribute('bT', new T.BufferAttribute(aT, 3)); hg.setAttribute('bB', new T.BufferAttribute(aB, 3)); hg.setAttribute('bN', new T.BufferAttribute(aN, 3)); hg.setAttribute('hN', new T.BufferAttribute(hi.N, 3)); hg.setIndex(new T.BufferAttribute(Uint32Array.from(idx), 1));
+  const hm = new T.ShaderMaterial({ vertexShader: vsh, fragmentShader: fsh, side: T.DoubleSide, depthTest: false, depthWrite: false });
+  const sg = new T.BufferGeometry(), ne = ex.uv.length / 2; sg.setAttribute('position', new T.BufferAttribute(new Float32Array(ne * 3), 3)); sg.setAttribute('bUV', new T.BufferAttribute(Float32Array.from(ex.uv), 2)); sg.setAttribute('bT', new T.BufferAttribute(Float32Array.from(ex.t), 3)); sg.setAttribute('bB', new T.BufferAttribute(Float32Array.from(ex.b), 3)); sg.setAttribute('bN', new T.BufferAttribute(Float32Array.from(ex.n), 3)); sg.setAttribute('hN', new T.BufferAttribute(Float32Array.from(ex.h), 3));
+  const smesh = new T.Mesh(sg, hm); smesh.frustumCulled = false; smesh.renderOrder = 1; // seam triangles first, so the islands' own triangles win wherever they overlap
+  const bm = new T.Mesh(base, baseMat), hmesh = new T.Mesh(hg, hm); bm.frustumCulled = hmesh.frustumCulled = false; bm.renderOrder = 0; hmesh.renderOrder = 2; sc.add(bm, smesh, hmesh);
+  const prevRT = renderer.getRenderTarget(), prevCC = renderer.getClearColor(new T.Color()), prevCA = renderer.getClearAlpha();
+  renderer.setRenderTarget(rt); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(sc, cam);
+  const px = new Uint8Array(size * size * 4); renderer.readRenderTargetPixels(rt, 0, 0, size, size, px);
+  renderer.setRenderTarget(prevRT); renderer.setClearColor(prevCC, prevCA); rt.dispose(); base.dispose(); hg.dispose(); sg.dispose(); hm.dispose(); baseMat.dispose();
+  progress(0.9); await tick();
+  // grow islands outward by a few pixels so mipmaps and filtering never pull in the empty background
+  for (let it = 0; it < 6; it++) { const src = px.slice(); for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) { const o = (y * size + x) * 4; if (src[o + 3]) continue; let r = 0, g = 0, b = 0, c = 0;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= size || yy >= size) continue; const q = (yy * size + xx) * 4; if (!src[q + 3]) continue; r += src[q]; g += src[q + 1]; b += src[q + 2]; c++; }
+    if (c) { px[o] = r / c; px[o + 1] = g / c; px[o + 2] = b / c; px[o + 3] = 255; } } }
+  for (let o = 0; o < px.length; o += 4) if (!px[o + 3]) { px[o] = 128; px[o + 1] = 128; px[o + 2] = 255; px[o + 3] = 255; }
+  // into a canvas, top row = v = 1 (rendered rows start at v = 0)
+  const cv = document.createElement('canvas'); cv.width = cv.height = size; const ctx = cv.getContext('2d'), im = ctx.createImageData(size, size);
+  for (let y = 0; y < size; y++) im.data.set(px.subarray(y * size * 4, (y + 1) * size * 4), (size - 1 - y) * size * 4); ctx.putImageData(im, 0, 0);
+  nrmSet({ size, cv });
+  progress(1); return true;
+}
+function nrmSet(n) { if (M.nrm && M.nrm.tex) M.nrm.tex.dispose(); if (n) { n.tex = new T.CanvasTexture(n.cv); n.tex.anisotropy = 4; } M.nrm = n; nrmApply(); }
+function nrmApply() { if (!M) return; const on = !!(M.nrm && M.geo.attributes.uv), ms = Array.isArray(M.mat) ? M.mat : [M.mat];
+  for (const m of ms) if ('normalMap' in m) { m.normalMap = on ? M.nrm.tex : null; if (m.normalScale) m.normalScale.set(1, NRM_FLIPY); m.needsUpdate = true; }
+  if (M._rm) { M._rm.forEach(m => m.dispose()); M._rm = null; } if (mode === 'render') renderSync(); dirty(); }
+var NRM_FLIPY = 1;
+function nrmSavePNG() { if (!M.nrm) return; M.nrm.cv.toBlob(b => saveBlob(b, safeName() + '_normal.png'), 'image/png'); }
+
 // ======================================================================================= Decimate (Blender: Decimate modifier → Collapse, applied)
 // Quadric edge collapse (Garland–Heckbert) done as "half-edge" collapses: every vertex that stays is one of the original
 // vertices, so colours, UVs, textures and skin weights carry over exactly. Collapses that would fold a triangle over, pinch the
@@ -2977,11 +3068,11 @@ function decimatedGeometry(res) {
   if (groups) { let s0 = 0; for (let gi = 0; gi < groups.length; gi++) { let c = 0; while (s0 + c < ordr.length && grp[ordr[s0 + c]] === gi) c++; if (c) ng.addGroup(s0 * 3, c * 3, groups[gi].materialIndex); s0 += c; } }
   ng.computeVertexNormals(); return { geo: ng, oldOf };
 }
-async function runDecimate(target) {
+async function runDecimate(target, opts = {}) {
   if (shapesBlock()) return; if (!M) return; if (mode === 'edit') setMode('sculpt');
   const t0 = M.topo.nt; target = Math.max(200, Math.min(t0 - 1, Math.round(target)));
   const bar = $('#prog'); bar.hidden = false; bar.firstChild.style.width = '2%'; await tick();
-  const wasDyn = S.dyntopo; S.dyntopo = false; DY = null;
+  const wasDyn = S.dyntopo; S.dyntopo = false; DY = null; const bake = opts.bake ?? S.decBake ?? true, bsize = opts.size || S.decSize || 2048, hi = bake ? hiSnapshot() : null;
   src = Int32Array.from({ length: t0 }, (_, k) => k);
   let res; try { res = await decimateTo(target, p => bar.firstChild.style.width = (2 + p * 88) + '%'); } catch (e) { console.error(e); bar.hidden = true; toast('Decimate failed: ' + e.message); return; }
   if (!res) { bar.hidden = true; return; }
@@ -2990,8 +3081,13 @@ async function runDecimate(target) {
     for (let nwv = 0; nwv < t.nw; nwv++) { const ow = oldOf[t.wHead[nwv]]; for (let k = 0; k < SLOTS; k++) { b[nwv * SLOTS + k] = oldW.b[ow * SLOTS + k]; w[nwv * SLOTS + k] = oldW.w[ow * SLOTS + k]; } } return { ...oldW, b, w }; };
   bar.firstChild.style.width = '95%'; await tick();
   swapGeometry(geo, M.bones && oldW ? remapWeights : undefined); bar.hidden = true;
+  let baked = false;
+  if (hi) { bar.hidden = false; bar.firstChild.style.width = '0%'; await tick();
+    if (!M.geo.attributes.uv) { toast('Making UVs for the detail map (Smart UV Project)…'); await tick(); await runUnwrap('smart'); }
+    const prev = M.nrm || null; try { baked = await bakeNormalMap(hi, bsize, p => bar.firstChild.style.width = (p * 100).toFixed(0) + '%'); } catch (e) { console.error(e); toast('Detail bake failed: ' + e.message); }
+    if (baked) { const now = M.nrm; pushUndo({ undo: () => nrmSet(prev), redo: () => nrmSet(now) }); } bar.hidden = true; }
   if (wasDyn) { S.dyntopo = true; dynFromModel(); dynInstall(); }
-  toast('Decimated ' + t0.toLocaleString() + ' → ' + M.topo.nt.toLocaleString() + ' triangles' + (M.bones ? ', rig and weights kept.' : '.') + ' Undo brings the original back.');
+  toast('Decimated ' + t0.toLocaleString() + ' → ' + M.topo.nt.toLocaleString() + ' triangles' + (baked ? ', details baked into a ' + bsize + ' normal map' : '') + (M.bones ? ', rig and weights kept.' : '.') + ' Undo brings the original back.');
 }
 function decimatePanel() {
   if (!M) return; const n = M.topo.nt; let target = Math.min(n, n > SCULPT_COMFORT ? SCULPT_COMFORT : Math.round(n / 2));
@@ -3001,6 +3097,8 @@ function decimatePanel() {
     const inp = document.createElement('input'); inp.type = 'number'; inp.inputMode = 'numeric'; inp.min = 200; inp.max = n; inp.value = target; inp.style.cssText = 'width:100%;padding:12px;border-radius:12px;border:1px solid #fff3;background:#0003;color:inherit;font:16px system-ui;margin:6px 0';
     inp.oninput = () => { const v = parseInt(inp.value, 10); if (v > 0) set(v); }; sec('Or type an exact number').append(inp);
     sec('Presets').append(...[['Sculpt-ready', Math.min(n, SCULPT_COMFORT)], ['Half', n / 2], ['Game (50k)', 50000], ['Low poly (10k)', 10000]].filter(([, v]) => v < n).map(([l, v]) => chip(l + ' · ' + Math.round(v).toLocaleString(), () => { set(v); inp.value = target; })));
+    sec('Keep details as a texture').append(chip('Bake a normal map', () => { S.decBake = !(S.decBake ?? true); saveSettings(); }, { on: () => S.decBake ?? true }), ...[1024, 2048, 4096].map(z => chip(String(z), () => { S.decSize = z; saveSettings(); }, { on: () => (S.decSize || 2048) === z })),
+      note('The wrinkles, pores and creases that get removed are painted into a normal map, so the light still catches them. Like Blender’s Bake → Normal. Without UVs the model gets Smart UV Project first.'));
     sec('Apply').append(chip('Decimate now', () => { closeSheet(); runDecimate(target); }, { acc: true }), note('Removes small bumps, wrinkles and creases first; arms, fingers, ears and open edges keep their shape. Colours, textures, UVs, the rig and weights stay. You can Undo.'));
     set(target);
   });
@@ -3136,7 +3234,7 @@ async function exportGlb() {
   if (!M) return; const prevMode = mode; if (mode === 'weights') setMode('pose'); A.playing = false;
   let pose = null, clip = null;
   if (M.bones) { pose = poseArr(); clip = bakeClip(); resetPose(false); }
-  const toStd = m => m.isMeshMatcapMaterial ? new T.MeshStandardMaterial({ color: 0xffffff, roughness: .6, vertexColors: m.vertexColors !== false, map: m.map || null }) : m;
+  const toStd = m => m.isMeshMatcapMaterial ? new T.MeshStandardMaterial({ color: 0xffffff, roughness: .6, vertexColors: m.vertexColors !== false, normalMap: m.normalMap || null, map: m.map || null }) : m;
   const mats = (Array.isArray(M.mat) ? M.mat : [M.mat]).map(toStd), mat = mats.length === 1 ? mats[0] : mats;
   const sk = M.skinned, old = sk ? sk.material : null; let input;
   if (sk) { sk.material = mat; input = [sk, M.armature]; } else { input = new T.Mesh(M.geo, mat); input.name = projectName; }
@@ -3377,14 +3475,14 @@ function renderMat(src) {
   else if (kind === 'skin') m = new T.MeshPhysicalMaterial({ roughness: .5, sheen: .35, sheenRoughness: .6, sheenColor: new T.Color(0xff9c80) });
   else if (kind === 'plastic') m = new T.MeshStandardMaterial({ roughness: .3, metalness: 0 });
   else m = new T.MeshStandardMaterial({ roughness: .62, metalness: 0 });
-  m.vertexColors = !(src && src.map && src.vertexColors === false); if (src && src.map) m.map = src.map;
+  m.vertexColors = !(src && src.map && src.vertexColors === false); if (src && src.map) m.map = src.map; if (src && src.normalMap && 'normalMap' in m) { m.normalMap = src.normalMap; if (m.normalScale && src.normalScale) m.normalScale.copy(src.normalScale); }
   if ('roughness' in m && R.rough != null) m.roughness = R.rough; if ('metalness' in m && R.metal != null) m.metalness = R.metal;
   if ('envMapIntensity' in m) m.envMapIntensity = (m.metalness > 0.5 ? 1 : 0.35) * R.wStr; return m;
 }
 const allObjs = () => typeof SCN !== 'undefined' && SCN.objs.length ? SCN.objs.filter(o => o.M) : [null];
 function syncMaterials() { for (const o of allObjs()) withObj(o, syncMaterialsOne); }
 function syncMaterialsOne() {
-  const key = [M.matKind, R.look, R.bands, R.rough, R.metal, R.wStr, M.tex && M.geo.attributes.uv ? M.tex.tex.uuid : ''].join(); const src = Array.isArray(M.mat) ? M.mat : [M.mat];
+  const key = [M.matKind, R.look, R.bands, R.rough, R.metal, R.wStr, M.tex && M.geo.attributes.uv ? M.tex.tex.uuid : '', M.nrm && M.nrm.tex ? M.nrm.tex.uuid : ''].join(); const src = Array.isArray(M.mat) ? M.mat : [M.mat];
   if (!M._rm || M._rmKey !== key || M._rm.length !== src.length) { if (M._rm) M._rm.forEach(m => { if (m.gradientMap) m.gradientMap.dispose(); m.dispose(); }); M._rm = src.map(renderMat); M._rmKey = key; }
   const mm = M._rm.length === 1 ? M._rm[0] : M._rm; M.mesh.material = mm; if (M.skinned) M.skinned.material = mm;
 }
@@ -4177,7 +4275,7 @@ function objRestoreMeta(d) {
 const sceneHasAnim = () => sceneHasEmitters() || (SCN.objs.length > 1 ? SCN.objs.some(o => o === activeSlot() ? animHasKeys() : (o.A && [...o.A.ch.values()].some(c => c.keys.length))) : animHasKeys());
 $('#title').addEventListener('click', () => { if (WS === '3d' && M && !$('#rres')) outlinerPanel(); });
 // ---- File → Export GLB · whole scene (Blender: File → Export → glTF 2.0, all visible objects, animation on)
-function sceneExportMat(Mo) { const toStd = m => m.isMeshMatcapMaterial ? new T.MeshStandardMaterial({ color: 0xffffff, roughness: .6, vertexColors: m.vertexColors !== false, map: m.map || null }) : m; const ms = (Array.isArray(Mo.mat) ? Mo.mat : [Mo.mat]).map(toStd); return ms.length === 1 ? ms[0] : ms; }
+function sceneExportMat(Mo) { const toStd = m => m.isMeshMatcapMaterial ? new T.MeshStandardMaterial({ color: 0xffffff, roughness: .6, vertexColors: m.vertexColors !== false, map: m.map || null, normalMap: m.normalMap || null }) : m; const ms = (Array.isArray(Mo.mat) ? Mo.mat : [Mo.mat]).map(toStd); return ms.length === 1 ? ms[0] : ms; }
 function hairExportGeo(src, skinned) { // camera-facing ribbons become flat strips that lie along the surface
   const P = src.attributes.position.array, TG = src.attributes.aTan.array, W = src.attributes.aW.array, N = src.attributes.normal.array, n = P.length / 3, pos = new Float32Array(n * 3), t = new T.Vector3(), nn = new T.Vector3(), sd = new T.Vector3();
   for (let i = 0; i < n; i++) { t.fromArray(TG, i * 3).normalize(); nn.fromArray(N, i * 3); sd.crossVectors(t, nn); if (sd.lengthSq() < 1e-10) sd.set(1, 0, 0); sd.normalize().multiplyScalar(W[i]); pos[i * 3] = P[i * 3] + sd.x; pos[i * 3 + 1] = P[i * 3 + 1] + sd.y; pos[i * 3 + 2] = P[i * 3 + 2] + sd.z; }
@@ -4378,7 +4476,7 @@ function texCreate(size = 1024, fromColors = true) {
   const data = ctx.getImageData(0, 0, size, size); M.tex = { size, cv, ctx, data, tex: new T.CanvasTexture(cv) }; M.tex.tex.encoding = T.sRGBEncoding; M.tex.tex.anisotropy = 4;
   if (fromColors) texBakeVertexColors(); texFlush(0, 0, size, size); texApplyToMats();
 }
-function texApplyToMats() { if (!M) return; const on = !!(M.tex && M.geo.attributes.uv), ms = Array.isArray(M.mat) ? M.mat : [M.mat]; for (const m of ms) { m.map = on ? M.tex.tex : null; m.vertexColors = !on; m.needsUpdate = true; } if (mode === 'render') renderSync(); dirty(); }
+function texApplyToMats() { if (!M) return; const on = !!(M.tex && M.geo.attributes.uv), ms = Array.isArray(M.mat) ? M.mat : [M.mat]; for (const m of ms) { m.map = on ? M.tex.tex : null; m.vertexColors = !on; m.needsUpdate = true; } if (M.nrm) { nrmApply(); return; } if (mode === 'render') renderSync(); dirty(); }
 function texRemove() { if (!M || !M.tex) return; M.tex.tex.dispose(); M.tex = null; texApplyToMats(); toast('Texture removed. Vertex colours show again.'); buildStrip(); refresh(); }
 function texFlush(x0, y0, w, h) { const t = M.tex; x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); w = Math.min(t.size - x0, Math.ceil(w)); h = Math.min(t.size - y0, Math.ceil(h)); if (w <= 0 || h <= 0) return; t.ctx.putImageData(t.data, 0, 0, x0, y0, w, h); t.tex.needsUpdate = true; dirty(); }
 // rasterise one triangle in texture space; cb(px, py, l0, l1, l2) with barycentrics (slightly outside the edges for a 1.5 px margin)
@@ -4476,6 +4574,7 @@ function texStripUI(add) {
 }
 function texPanel() {
   openPanel('Texture', sec => {
+    if (M.nrm) sec('Normal map (' + M.nrm.size + ')').append(chip('Save normal map PNG', nrmSavePNG), chip('Remove normal map', () => { const prev = M.nrm; nrmSet(null); pushUndo({ undo: () => nrmSet(prev), redo: () => nrmSet(null) }); texPanel(); }));
     const a = sec('Image'); a.append(chip('Save PNG', texSavePNG, { enabled: () => !!M.tex }), chip('Load image', texLoadImage), chip('Bake vertex colours', () => { if (!M.tex) return; texBeginUndo(); TP.stroke.bb = [0, 0, M.tex.size - 1, M.tex.size - 1]; texBakeVertexColors(); texFlush(0, 0, M.tex.size, M.tex.size); texEndUndo(); toast('Vertex colours baked into the texture.'); }));
     const b = sec('Resolution (new textures)'); for (const s of [512, 1024, 2048]) b.append(chip(s + ' px', () => { S.texSize = s; saveSettings(); if (M.tex && M.tex.size !== s) texResize(s); }, { on: () => (M.tex ? M.tex.size : S.texSize || 1024) === s }));
     sec('').append(chip('Remove texture', () => { closeSheet(); texRemove(); }, { enabled: () => !!M.tex }), note('Painting needs UVs: Smart UV Project runs automatically the first time. For clean islands, mark seams in Edit Mode and Unwrap.'));
@@ -5613,7 +5712,7 @@ function gpTitle() {
   if (!M) { const keep = [projectId, projectName]; await loadBase('sphere'); [projectId, projectName] = keep; }
   if (WS === '3d') setMode('sculpt'); else { setMode('gdraw'); gpFit(); } frameModel(); $('#loading').remove();
   showSplash();
-  window.PS = { get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
+  window.PS = { get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, bakeNormalMap, hiSnapshot, nrmSet, get NRM_FLIPY() { return NRM_FLIPY; }, set NRM_FLIPY(v) { NRM_FLIPY = v; }, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
 })();
 }
 </script>
