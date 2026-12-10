@@ -2904,6 +2904,112 @@ function deleteButton(r, after) { const del = document.createElement('span'); de
   return del; }
 
 // ======================================================================================= GLB import / export
+// ======================================================================================= Decimate (Blender: Decimate modifier → Collapse, applied)
+// Quadric edge collapse (Garland–Heckbert) done as "half-edge" collapses: every vertex that stays is one of the original
+// vertices, so colours, UVs, textures and skin weights carry over exactly. Collapses that would fold a triangle over, pinch the
+// mesh into a non-manifold knot or eat into an open border are refused, so arms, fingers and ears keep their shape while
+// small bumps, wrinkles and creases are the first to go.
+const SCULPT_COMFORT = 250000; // triangles that still sculpt smoothly on a current phone (Galaxy S25 class)
+async function decimateTo(target, progress = () => {}) {
+  const t = M.topo, nw = t.nw, P = t.wPos, tris = Int32Array.from(t.tris); let nt = t.nt; if (target >= nt) return null;
+  // quadrics: 10 floats per vertex (symmetric 4x4), from face planes weighted by area
+  const Q = new Float64Array(nw * 10), addPlane = (w, a, b, c, d, s) => { const o = w * 10; Q[o] += s * a * a; Q[o + 1] += s * a * b; Q[o + 2] += s * a * c; Q[o + 3] += s * a * d; Q[o + 4] += s * b * b; Q[o + 5] += s * b * c; Q[o + 6] += s * b * d; Q[o + 7] += s * c * c; Q[o + 8] += s * c * d; Q[o + 9] += s * d * d; };
+  const fn = (k, out) => { const a = tris[k * 3] * 3, b = tris[k * 3 + 1] * 3, c = tris[k * 3 + 2] * 3, ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2], vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2]; out[0] = uy * vz - uz * vy; out[1] = uz * vx - ux * vz; out[2] = ux * vy - uy * vx; return out; };
+  const nv3 = [0, 0, 0];
+  for (let k = 0; k < nt; k++) { fn(k, nv3); const l = Math.hypot(nv3[0], nv3[1], nv3[2]); if (l < 1e-20) continue; const a = nv3[0] / l, b = nv3[1] / l, c = nv3[2] / l, w0 = tris[k * 3], d = -(a * P[w0 * 3] + b * P[w0 * 3 + 1] + c * P[w0 * 3 + 2]), s = l * 0.5; for (let e = 0; e < 3; e++) addPlane(tris[k * 3 + e], a, b, c, d, s); }
+  // open borders: a stiff plane through each border edge, perpendicular to its face, so holes and edges don't shrink
+  { const em = new Map(); for (let k = 0; k < nt; k++) for (let e = 0; e < 3; e++) { const a = tris[k * 3 + e], b = tris[k * 3 + (e + 1) % 3], key = a < b ? a * nw + b : b * nw + a; em.set(key, em.has(key) ? -1 : k); }
+    for (const [key, k] of em) { if (k < 0) continue; const a = Math.floor(key / nw), b = key % nw; fn(k, nv3); const ex = P[b * 3] - P[a * 3], ey = P[b * 3 + 1] - P[a * 3 + 1], ez = P[b * 3 + 2] - P[a * 3 + 2], el = Math.hypot(ex, ey, ez); let px = ey * nv3[2] - ez * nv3[1], py = ez * nv3[0] - ex * nv3[2], pz = ex * nv3[1] - ey * nv3[0]; const pl = Math.hypot(px, py, pz); if (pl < 1e-20) continue; px /= pl; py /= pl; pz /= pl; const d = -(px * P[a * 3] + py * P[a * 3 + 1] + pz * P[a * 3 + 2]), s = el * el * 20; addPlane(a, px, py, pz, d, s); addPlane(b, px, py, pz, d, s); } }
+  const err = (u, w, x, y, z) => { const o = u * 10, q = w * 10; const q0 = Q[o] + Q[q], q1 = Q[o + 1] + Q[q + 1], q2 = Q[o + 2] + Q[q + 2], q3 = Q[o + 3] + Q[q + 3], q4 = Q[o + 4] + Q[q + 4], q5 = Q[o + 5] + Q[q + 5], q6 = Q[o + 6] + Q[q + 6], q7 = Q[o + 7] + Q[q + 7], q8 = Q[o + 8] + Q[q + 8], q9 = Q[o + 9] + Q[q + 9];
+    return Math.max(0, q0 * x * x + 2 * q1 * x * y + 2 * q2 * x * z + 2 * q3 * x + q4 * y * y + 2 * q5 * y * z + 2 * q6 * y + q7 * z * z + 2 * q8 * z + q9); };
+  const alive = new Uint8Array(nw).fill(1), lock = new Uint8Array(nw), border = new Uint8Array(nw), start = nt; let pass = 0;
+  while (nt > target && pass < 40) { pass++;
+    // vertex → triangle lists and edges for this pass
+    const vs = new Int32Array(nw + 1); for (let k = 0; k < nt * 3; k++) vs[tris[k] + 1]++; for (let i = 0; i < nw; i++) vs[i + 1] += vs[i];
+    const vl = new Int32Array(nt * 3), fill = new Int32Array(nw); for (let k = 0; k < nt; k++) for (let e = 0; e < 3; e++) { const w = tris[k * 3 + e]; vl[vs[w] + fill[w]++] = k; }
+    const em = new Map(); border.fill(0);
+    for (let k = 0; k < nt; k++) for (let e = 0; e < 3; e++) { const a = tris[k * 3 + e], b = tris[k * 3 + (e + 1) % 3], key = a < b ? a * nw + b : b * nw + a; em.set(key, (em.get(key) || 0) + 1); }
+    const E = []; for (const [key, c] of em) { const a = Math.floor(key / nw), b = key % nw; if (c === 1) { border[a] = 1; border[b] = 1; } E.push(a, b, c); }
+    const ne = E.length / 3, cost = new Float32Array(ne), dir = new Uint8Array(ne);
+    for (let i = 0; i < ne; i++) { const a = E[i * 3], b = E[i * 3 + 1], c1 = err(a, b, P[b * 3], P[b * 3 + 1], P[b * 3 + 2]), c2 = err(a, b, P[a * 3], P[a * 3 + 1], P[a * 3 + 2]); // a→b or b→a
+      let ab = c1 <= c2; if (border[a] && !border[b]) ab = true; else if (border[b] && !border[a]) ab = false; // a border vertex may only move along the border
+      if (border[a] && border[b] && E[i * 3 + 2] !== 1) { cost[i] = Infinity; continue; } // an interior edge between two border vertices would close a gap
+      cost[i] = ab ? c1 : c2; dir[i] = ab ? 1 : 0; }
+    // collapse the cheapest edges first, at most one change per neighbourhood in a pass
+    const need = nt - target, order = Uint32Array.from({ length: ne }, (_, i) => i).sort((i, j) => cost[i] - cost[j]);
+    lock.fill(0); const remap = new Int32Array(nw); for (let i = 0; i < nw; i++) remap[i] = i; let removedTris = 0, did = 0; const n1 = [0, 0, 0], n2 = [0, 0, 0];
+    for (let oi = 0; oi < ne && removedTris < need; oi++) { const i = order[oi]; if (!(cost[i] < Infinity)) break; const a = E[i * 3], b = E[i * 3 + 1], u = dir[i] ? a : b, w = dir[i] ? b : a; if (lock[u] || lock[w]) continue;
+      // link condition: u and w may share only the two vertices opposite the edge (one on a border)
+      let common = 0; for (let x = vs[u]; x < vs[u + 1]; x++) { const k = vl[x]; for (let e = 0; e < 3; e++) { const z = tris[k * 3 + e]; if (z === u || z === w) continue; let hit = false; for (let y = vs[w]; y < vs[w + 1] && !hit; y++) { const k2 = vl[y]; hit = tris[k2 * 3] === z || tris[k2 * 3 + 1] === z || tris[k2 * 3 + 2] === z; } if (hit) common++; } }
+      if (common / 2 > (E[i * 3 + 2] === 1 ? 1 : 2)) continue; // each shared vertex is counted twice (two triangles each)
+      // no triangle around u may flip or collapse to a sliver when u moves onto w
+      let ok = true, gone = 0; for (let x = vs[u]; x < vs[u + 1] && ok; x++) { const k = vl[x], A = tris[k * 3], B = tris[k * 3 + 1], C = tris[k * 3 + 2]; if (A === w || B === w || C === w) { gone++; continue; }
+        fn(k, n1); const sv = [A, B, C].map(z => z === u ? w : z), ux = P[sv[1] * 3] - P[sv[0] * 3], uy = P[sv[1] * 3 + 1] - P[sv[0] * 3 + 1], uz = P[sv[1] * 3 + 2] - P[sv[0] * 3 + 2], vx = P[sv[2] * 3] - P[sv[0] * 3], vy = P[sv[2] * 3 + 1] - P[sv[0] * 3 + 1], vz = P[sv[2] * 3 + 2] - P[sv[0] * 3 + 2];
+        n2[0] = uy * vz - uz * vy; n2[1] = uz * vx - ux * vz; n2[2] = ux * vy - uy * vx; const l1 = Math.hypot(n1[0], n1[1], n1[2]), l2 = Math.hypot(n2[0], n2[1], n2[2]); if (l2 < 1e-24 || (n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2]) < 0.2 * l1 * l2) ok = false; }
+      if (!ok) continue;
+      remap[u] = w; alive[u] = 0; for (let q = 0; q < 10; q++) Q[w * 10 + q] += Q[u * 10 + q]; removedTris += gone; did++;
+      for (const v of [u, w]) for (let x = vs[v]; x < vs[v + 1]; x++) { const k = vl[x]; lock[tris[k * 3]] = lock[tris[k * 3 + 1]] = lock[tris[k * 3 + 2]] = 1; } }
+    if (!did) break;
+    let o = 0; for (let k = 0; k < nt; k++) { const a = remap[tris[k * 3]], b = remap[tris[k * 3 + 1]], c = remap[tris[k * 3 + 2]]; if (a === b || b === c || a === c) continue; tris[o * 3] = a; tris[o * 3 + 1] = b; tris[o * 3 + 2] = c; src[o] = src[k]; o++; } nt = o;
+    progress(Math.min(1, (start - nt) / Math.max(1, start - target))); await tick();
+  }
+  return { tris: tris.subarray(0, nt * 3), src: src.subarray(0, nt), nt };
+}
+var src = null; // original triangle each surviving triangle came from (set per run)
+// Build the new render mesh: each surviving triangle keeps its own corners where it can, and a moved corner takes the copy of its
+// new vertex (UV seam side) whose UV is closest to the corner it replaced — so textures and UV islands stay put.
+function decimatedGeometry(res) {
+  const g = M.geo, t = M.topo, I = g.index.array, uv = g.attributes.uv ? g.attributes.uv.array : null, groups = g.groups && g.groups.length ? g.groups : null;
+  const triGroup = k => { if (!groups) return 0; const f = k * 3; for (let i = 0; i < groups.length; i++) if (f >= groups[i].start && f < groups[i].start + groups[i].count) return i; return 0; };
+  // render corners of each original welded triangle (topology skips degenerate triangles, so map welded tri → index triangle)
+  const wtri2idx = new Int32Array(t.nt); { let q = 0; for (let k = 0; k + 2 < I.length; k += 3) { const a = t.vToW[I[k]], b = t.vToW[I[k + 1]], c = t.vToW[I[k + 2]]; if (a !== b && b !== c && a !== c) wtri2idx[q++] = k / 3; } }
+  const out = new Uint32Array(res.nt * 3), grp = new Int32Array(res.nt);
+  for (let k = 0; k < res.nt; k++) { const ok = wtri2idx[res.src[k]]; grp[k] = triGroup(ok);
+    for (let e = 0; e < 3; e++) { const w = res.tris[k * 3 + e], r0 = I[ok * 3 + e]; if (t.vToW[r0] === w) { out[k * 3 + e] = r0; continue; }
+      let best = t.wHead[w], bd = Infinity; if (uv) for (let v = t.wHead[w]; v >= 0; v = t.vNext[v]) { const d = (uv[v * 2] - uv[r0 * 2]) ** 2 + (uv[v * 2 + 1] - uv[r0 * 2 + 1]) ** 2; if (d < bd) { bd = d; best = v; } } out[k * 3 + e] = best; } }
+  // compact render vertices
+  const used = new Int32Array(g.attributes.position.count).fill(-1); let nv = 0; for (let i = 0; i < out.length; i++) if (used[out[i]] < 0) used[out[i]] = nv++;
+  const ng = new T.BufferGeometry(); for (const [name, a] of Object.entries(g.attributes)) { if (name === 'mask') continue; const s = a.itemSize, arr = new a.array.constructor(nv * s); for (let v = 0; v < used.length; v++) if (used[v] >= 0) for (let j = 0; j < s; j++) arr[used[v] * s + j] = a.array[v * s + j]; ng.setAttribute(name, new T.BufferAttribute(arr, s, a.normalized)); }
+  const oldOf = new Int32Array(nv); for (let v = 0; v < used.length; v++) if (used[v] >= 0) oldOf[used[v]] = t.vToW[v];
+  // triangles sorted by material group
+  const ordr = Array.from({ length: res.nt }, (_, k) => k); if (groups) ordr.sort((a, b) => grp[a] - grp[b]);
+  const idx = new Uint32Array(res.nt * 3); ordr.forEach((k, i) => { idx[i * 3] = used[out[k * 3]]; idx[i * 3 + 1] = used[out[k * 3 + 1]]; idx[i * 3 + 2] = used[out[k * 3 + 2]]; }); ng.setIndex(new T.BufferAttribute(idx, 1));
+  if (groups) { let s0 = 0; for (let gi = 0; gi < groups.length; gi++) { let c = 0; while (s0 + c < ordr.length && grp[ordr[s0 + c]] === gi) c++; if (c) ng.addGroup(s0 * 3, c * 3, groups[gi].materialIndex); s0 += c; } }
+  ng.computeVertexNormals(); return { geo: ng, oldOf };
+}
+async function runDecimate(target) {
+  if (shapesBlock()) return; if (!M) return; if (mode === 'edit') setMode('sculpt');
+  const t0 = M.topo.nt; target = Math.max(200, Math.min(t0 - 1, Math.round(target)));
+  const bar = $('#prog'); bar.hidden = false; bar.firstChild.style.width = '2%'; await tick();
+  const wasDyn = S.dyntopo; S.dyntopo = false; DY = null;
+  src = Int32Array.from({ length: t0 }, (_, k) => k);
+  let res; try { res = await decimateTo(target, p => bar.firstChild.style.width = (2 + p * 88) + '%'); } catch (e) { console.error(e); bar.hidden = true; toast('Decimate failed: ' + e.message); return; }
+  if (!res) { bar.hidden = true; return; }
+  const { geo, oldOf } = decimatedGeometry(res), oldW = M.weights, oldT = M.topo;
+  const remapWeights = () => { if (!oldW) return null; const t = M.topo, b = new Int16Array(t.nw * SLOTS).fill(-1), w = new Float32Array(t.nw * SLOTS);
+    for (let nwv = 0; nwv < t.nw; nwv++) { const ow = oldOf[t.wHead[nwv]]; for (let k = 0; k < SLOTS; k++) { b[nwv * SLOTS + k] = oldW.b[ow * SLOTS + k]; w[nwv * SLOTS + k] = oldW.w[ow * SLOTS + k]; } } return { ...oldW, b, w }; };
+  bar.firstChild.style.width = '95%'; await tick();
+  swapGeometry(geo, M.bones && oldW ? remapWeights : undefined); bar.hidden = true;
+  if (wasDyn) { S.dyntopo = true; dynFromModel(); dynInstall(); }
+  toast('Decimated ' + t0.toLocaleString() + ' → ' + M.topo.nt.toLocaleString() + ' triangles' + (M.bones ? ', rig and weights kept.' : '.') + ' Undo brings the original back.');
+}
+function decimatePanel() {
+  if (!M) return; const n = M.topo.nt; let target = Math.min(n, n > SCULPT_COMFORT ? SCULPT_COMFORT : Math.round(n / 2));
+  openPanel('Decimate', sec => {
+    const info = note(''), set = v => { target = Math.max(200, Math.min(n, Math.round(v))); info.textContent = n.toLocaleString() + ' → ' + target.toLocaleString() + ' triangles (' + Math.round(target / n * 100) + '%)'; };
+    sec('How many triangles?').append(info, slider('Keep', 0.02, 1, () => target / n, v => set(v * n), v => Math.round(v * 100) + '%'));
+    const inp = document.createElement('input'); inp.type = 'number'; inp.inputMode = 'numeric'; inp.min = 200; inp.max = n; inp.value = target; inp.style.cssText = 'width:100%;padding:12px;border-radius:12px;border:1px solid #fff3;background:#0003;color:inherit;font:16px system-ui;margin:6px 0';
+    inp.oninput = () => { const v = parseInt(inp.value, 10); if (v > 0) set(v); }; sec('Or type an exact number').append(inp);
+    sec('Presets').append(...[['Sculpt-ready', Math.min(n, SCULPT_COMFORT)], ['Half', n / 2], ['Game (50k)', 50000], ['Low poly (10k)', 10000]].filter(([, v]) => v < n).map(([l, v]) => chip(l + ' · ' + Math.round(v).toLocaleString(), () => { set(v); inp.value = target; })));
+    sec('Apply').append(chip('Decimate now', () => { closeSheet(); runDecimate(target); }, { acc: true }), note('Removes small bumps, wrinkles and creases first; arms, fingers, ears and open edges keep their shape. Colours, textures, UVs, the rig and weights stay. You can Undo.'));
+    set(target);
+  });
+}
+// a dense model opened from a file: offer to bring it down to a sculptable size
+function offerDecimate(name) { if (!M || M.topo.nt <= SCULPT_COMFORT * 1.2) return;
+  openPanel(name + ' is very detailed', sec => sec(M.topo.nt.toLocaleString() + ' triangles').append(note('Sculpting is smooth up to about ' + SCULPT_COMFORT.toLocaleString() + ' triangles on a phone. Above that every stroke slows down. Decimate removes the smallest details first and keeps the shape.'),
+    chip('Reduce to ' + SCULPT_COMFORT.toLocaleString(), () => { closeSheet(); runDecimate(SCULPT_COMFORT); }, { acc: true }), chip('Choose an amount…', () => { closeSheet(); decimatePanel(); }), chip('Keep it as it is', closeSheet))); }
+
 // ======================================================================================= FBX import (Blender: File → Import → FBX)
 // A character FBX (Meshy, Mixamo "with skin") opens with its mesh, skeleton, weights, textures and every animation.
 // An animation-only FBX (Mixamo "without skin") is put onto the character you already have, matched by bone name.
@@ -3022,7 +3128,7 @@ function importScene(root, name) {
   const b = new T.Box3().setFromBufferAttribute(geo.attributes.position), h = b.max.y - b.min.y;
   if (h > 50 || h < 0.05) { const s = 2 / h; geo.scale(s, s, s); joints.forEach(j => j.p.multiplyScalar(s)); toast('Scaled to fit.'); }
   projectId = null; projectName = name;
-  setModel(geo, mats, joints, weights, name); frameModel(); markDirty();
+  setModel(geo, mats, joints, weights, name); frameModel(); markDirty(); setTimeout(() => offerDecimate(name), 900);
   toast(`Imported ${name}: ${geo.attributes.position.count.toLocaleString()} vertices` + (joints.length ? `, ${joints.length} bones` + (weights ? ' with weights' : '') : '') + '.');
 }
 let downloads = null; try { window.claude?.use?.('downloads').then(d => downloads = d).catch(() => {}); } catch (e) {}
@@ -3095,6 +3201,7 @@ function dyntopoPanel() {
     sec('Detail size').append(slider('Relative', 4, 40, () => S.detailPx, v => S.detailPx = v, v => Math.round(v) + ' px'), slider('Constant', 0.2, 5, () => S.detailConst, v => S.detailConst = v, v => v.toFixed(1) + '%'));
     const r = sec('Refine method'); for (const [k, n] of [['subdivide', 'Subdivide'], ['collapse', 'Collapse'], ['both', 'Subdivide Collapse']]) r.append(chip(n, () => { S.refine = k; saveSettings(); }, { on: () => S.refine === k }));
     const v = sec('Voxel remesh'); v.append(slider('Voxel size', 0.2, 3, () => S.voxel, x => S.voxel = x, x => x.toFixed(2) + '%'), chip('Remesh', () => { closeSheet(); voxelRemesh(); }, { acc: true }));
+    sec('Decimate').append(note(M.topo.nt.toLocaleString() + ' triangles now.'), chip('Decimate…', () => { closeSheet(); decimatePanel(); }));
   });
 }
 $('#tabs').innerHTML = TABS.map(([k, l]) => `<button class="tab" data-mode="${k}"><i></i>${l}</button>`).join('');
@@ -3131,7 +3238,7 @@ function buildStrip() {
     for (const k of ['draw', 'clay', 'claystrips', 'smooth', 'grab', 'crease', 'inflate', 'snake', 'mask']) if (k !== S.brush) add(chip(BRUSH_INFO[k].name, () => { S.brush = k; saveSettings(); buildStrip(); }));
     add(chip('Invert', () => { S.invert = !S.invert; saveSettings(); }, { on: () => S.invert, enabled: () => !BRUSH_INFO[S.brush].noInvert }), chip('Settings', brushSettingsPanel),
       chip('Mirror X', () => { S.mirror = !S.mirror; saveSettings(); }, { on: () => S.mirror }), chip('Symmetry', symmetryPanel, { on: () => S.symY || S.symZ || S.radial > 1 }),
-      chip('Dyntopo', dyntopoPanel, { on: () => S.dyntopo, label: () => S.dyntopo ? 'Dyntopo on' : 'Dyntopo · Remesh' }),
+      chip('Dyntopo', dyntopoPanel, { on: () => S.dyntopo, label: () => S.dyntopo ? 'Dyntopo on' : 'Dyntopo · Remesh' }), chip('Decimate', decimatePanel, { label: () => M && M.topo ? 'Decimate · ' + (M.topo.nt >= 1e6 ? (M.topo.nt / 1e6).toFixed(1) + 'M' : Math.round(M.topo.nt / 1000) + 'k') + ' tris' : 'Decimate' }),
       chip('Shape keys', shapesPanel, { on: () => M && M.shapeEditing >= 0, label: () => M && M.shapeEditing >= 0 ? 'Editing ' + M.shapes[M.shapeEditing].name : 'Shape keys' }),
       chip('Subdivide', subdivide, { enabled: () => !S.dyntopo }), chip('Fix mesh', fixMesh, { enabled: () => !S.dyntopo }), chip('Clear mask', () => maskAll(() => 0), { enabled: () => M && !!M.mask }), chip('Invert mask', () => maskAll(x => 1 - x), { enabled: () => !!M }));
     newRow().append(sizeSl(), slider('Strength', 0, 1, () => S.strength, v => S.strength = v, v => Math.round(v * 100) + '%'));
@@ -5506,7 +5613,7 @@ function gpTitle() {
   if (!M) { const keep = [projectId, projectName]; await loadBase('sphere'); [projectId, projectName] = keep; }
   if (WS === '3d') setMode('sculpt'); else { setMode('gdraw'); gpFit(); } frameModel(); $('#loading').remove();
   showSplash();
-  window.PS = { get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, setModel, sTop4, importFbx, boneKey, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
+  window.PS = { get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
 })();
 }
 </script>
