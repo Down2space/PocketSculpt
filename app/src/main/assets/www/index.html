@@ -999,7 +999,10 @@ function mirrorName(nm) {
   for (const [l, r] of [['Left', 'Right'], ['left', 'right']]) { if (nm.includes(l)) return [nm.replace(l, r), true]; if (nm.includes(r)) return [nm.replace(r, l), false]; }
   return null;
 }
-const jointIndex = nm => M.joints.findIndex(j => j.name === nm);
+const JOINT_ALT = { hips: 'pelvis', spine: 'spine_02', chest: 'spine_04', neck: 'neck_01', shoulder: 'clavicle', forearm: 'lowerarm', shin: 'calf', toe: 'ball' };
+const jointIndex = nm => { let i = M.joints.findIndex(j => j.name === nm); if (i >= 0 || !nm) return i; // the built-in poses use the simple names; a game-engine skeleton answers to them too
+  const m = /^([a-z]+)(_[LR])?$/.exec(nm); if (!m) return -1; const s = m[2] ? m[2].toLowerCase() : ''; i = M.joints.findIndex(j => j.name === m[1] + s); if (i >= 0) return i;
+  return JOINT_ALT[m[1]] ? M.joints.findIndex(j => j.name === JOINT_ALT[m[1]] + s) : -1; };
 function mirrorOf(i) { if (!M || i < 0) return -1; const m = mirrorName(M.joints[i].name); return m ? jointIndex(m[0]) : -1; }
 let selJoint = -1;
 function selectJoint(i) { selJoint = i; if (W) heatAll(); refresh(); dirty(); }
@@ -1115,7 +1118,7 @@ function sparseFromSplit(si, sw) {
 function segments() {
   const J = M.joints, segs = [];
   J.forEach((j, i) => {
-    if (!j.deform) return; const kids = J.map((c, k) => c.parent === i ? k : -1).filter(k => k >= 0);
+    if (!j.deform || TWIST_RE.test(j.name) || (/^jaw$/i.test(j.name) && j.parent >= 0 && /^head$/i.test(J[j.parent].name))) return; const kids = J.map((c, k) => c.parent === i ? k : -1).filter(k => k >= 0 && !TWIST_RE.test(J[k].name)); // twist bones get their share of the limb afterwards
     if (kids.length) kids.forEach(k => segs.push([i, j.p, J[k].p]));
     else if (j.parent >= 0) segs.push([i, j.p, j.p.clone().add(j.p.clone().sub(J[j.parent].p).multiplyScalar(0.35))]);
     else segs.push([i, j.p, j.p]);
@@ -1244,7 +1247,7 @@ async function solveWeights(progress) {
     if (!f && cb[o] >= 0) { S_.b[so] = cb[o]; S_.w[so] = 1; }
     sRenorm(S_, v);
   }
-  return S_;
+  twistSplit(S_); jawSplit(S_); return S_;
 }
 let binding = false;
 async function startBind() {
@@ -1267,7 +1270,7 @@ function buildSkeleton() {
   const J = M.joints; M.armature = new T.Group(); M.armature.name = 'Armature'; scene.add(M.armature);
   M.bones = J.map(j => { const b = new T.Bone(); b.name = j.name; return b; }); M.rest = [];
   J.forEach((j, i) => { const p = j.parent; (p >= 0 ? M.bones[p] : M.armature).add(M.bones[i]); M.bones[i].position.copy(p >= 0 ? j.p.clone().sub(J[p].p) : j.p); M.rest.push(M.bones[i].position.clone()); });
-  M.armature.updateMatrixWorld(true);
+  twistHook(M); M.armature.updateMatrixWorld(true);
   const sk = new T.SkinnedMesh(M.geo, M.mat); sk.frustumCulled = false;
   scene.add(sk); sk.bind(new T.Skeleton(M.bones), sk.matrixWorld); sk.name = 'Body'; M.skinned = sk; M.needsRebind = false; applyRestView(); if (M.shapes && M.shapes.length) buildMorphs(); if (M.psys && M.psys.length) psysRebuild();
 }
@@ -2602,7 +2605,7 @@ async function humanBase(kind, P) {
   const H = await humanData(); const X = morphHuman(H, P);
   if (kind === 'body') {
     const g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(X.slice(0, H.nf * 3), 3)); g.setIndex(new T.BufferAttribute(H.idx.slice(), 1)); g.computeVertexNormals();
-    return { geo: g, joints: humanSkeleton(H, X) };
+    return { geo: g, joints: P.rig === 'simple' ? humanSkeleton(H, X) : humanSkeletonFull(H, X) };
   }
   const J = n => humanJointPos(H, X, n);
   if (kind === 'bust') {
@@ -2798,6 +2801,9 @@ function showShapeSheet() {
     s.append(c);
   }
   if (b.prim) s.append(note('Even triangles everywhere, so every brush behaves the same. Tap Create to start.'));
+  if (b.human === 'body') { const r = document.createElement('div'); r.className = 'grid2'; const full = P.rig !== 'simple';
+    const c1 = chip('Full skeleton · 91 bones', () => { P.rig = 'full'; showShapeSheet(); regen(); }, { on: () => P.rig !== 'simple' }), c2 = chip('Simple · 62 bones', () => { P.rig = 'simple'; showShapeSheet(); regen(); }, { on: () => P.rig === 'simple' });
+    r.append(c1, c2); s.append(r, note(full ? 'Game-engine layout with Unreal bone names: 5 spine, 2 neck, jaw, clavicles, metacarpals and 3 bones per finger, toes, and twist bones in the arms and legs that follow on their own. Joints sit where the real joints are inside the body.' : 'Hips, spine, chest, neck, head, shoulders, arms, 3 bones per finger, legs and toes.')); }
   if (b.human) s.append(note('MakeHuman base mesh (CC0). Turn the model with one finger, then tap Create.'));
   if (b.glb) s.append(note('Generated with Meshy for PocketSculpt. Turn it with one finger, then tap Create.'));
   $('#app').append(s);
@@ -2907,6 +2913,96 @@ function deleteButton(r, after) { const del = document.createElement('span'); de
   return del; }
 
 // ======================================================================================= GLB import / export
+// ======================================================================================= Full anatomical skeleton (game-engine layout)
+// Joint centres come from the MakeHuman base mesh's joint helpers (hip sockets, knees, ankles, shoulders, elbows, wrists, every knuckle),
+// which sit where the real joints are inside the body. The extra bones a game skeleton has are placed by anatomy:
+// five spine bones along the curved spine (posterior, following the MakeHuman spine helpers), two neck bones, a jaw on the jaw hinge,
+// metacarpals in the palm, toe tips at the end of the foot, and twist bones along the upper arm, forearm, thigh and calf.
+// Bone names follow Unreal Engine's skeleton, so animations and exports line up with game projects.
+const TWIST_RE = /^(upperarm|lowerarm|thigh|calf)_twist_(\d+)_([lr])$/i;
+function humanSkeletonFull(H, X) {
+  const V = n => new T.Vector3(...humanJointPos(H, X, n)), list = [], add = (n, par, p, d = true) => list.push([n, par, p, d]);
+  let minY = Infinity; for (let v = 0; v < H.nf; v++) minY = Math.min(minY, X[v * 3 + 1]);
+  const hips = V('hips'), sp = V('spine'), ch = V('chest'), nk = V('neck'), hd = V('head');
+  add('root', null, new T.Vector3(0, minY, hips.z), false); add('pelvis', 'root', hips);
+  // the spine curve: lumbar curve, thoracic curve back, then forward to the base of the neck (Catmull-Rom through the helpers)
+  const curve = new T.CatmullRomCurve3([hips, sp, ch, nk], false, 'centripetal');
+  [0.13, 0.32, 0.51, 0.69, 0.86].forEach((f, k) => add('spine_0' + (k + 1), k ? 'spine_0' + k : 'pelvis', curve.getPointAt(f)));
+  add('neck_01', 'spine_05', nk); add('neck_02', 'neck_01', nk.clone().lerp(hd, 0.5)); add('head', 'neck_02', hd); add('head_end', 'head', V('head_end'), false);
+  const chin = V('jaw'); add('jaw', 'head', hd.clone().lerp(chin, 0.18)); add('jaw_end', 'jaw', chin, false); // the hinge sits just in front of the ear
+  const twists = [];
+  for (const [S, s] of [['_L', '_l'], ['_R', '_r']]) {
+    const sh = V('shoulder' + S), ua = V('upperarm' + S), fa = V('forearm' + S), wr = V('hand' + S);
+    add('clavicle' + s, 'spine_05', sh); add('upperarm' + s, 'clavicle' + s, ua); add('lowerarm' + s, 'upperarm' + s, fa); add('hand' + s, 'lowerarm' + s, wr);
+    const F = (f, k) => V('finger' + f + '_' + k + S);
+    add('thumb_01' + s, 'hand' + s, F(1, 1)); add('thumb_02' + s, 'thumb_01' + s, F(1, 2)); add('thumb_03' + s, 'thumb_02' + s, F(1, 3)); add('thumb_end' + s, 'thumb_03' + s, F(1, 4), false);
+    ['index', 'middle', 'ring', 'pinky'].forEach((n, i) => { const f = i + 2, mcp = F(f, 1); // the metacarpal starts about a quarter of the way from the wrist to the knuckle
+      add(n + '_metacarpal' + s, 'hand' + s, wr.clone().lerp(mcp, 0.27)); add(n + '_01' + s, n + '_metacarpal' + s, mcp); add(n + '_02' + s, n + '_01' + s, F(f, 2)); add(n + '_03' + s, n + '_02' + s, F(f, 3)); add(n + '_end' + s, n + '_03' + s, F(f, 4), false); });
+    const th = V('thigh' + S), kn = V('shin' + S), an = V('foot' + S), ball = V('toe' + S);
+    let tip = ball.clone(); for (let v = 0; v < H.nf; v++) { const x = X[v * 3], y = X[v * 3 + 1], z = X[v * 3 + 2]; if (Math.sign(x) === Math.sign(ball.x) && Math.abs(x - ball.x) < 0.05 && y < an.y && z > tip.z) tip.set(ball.x, ball.y, z); }
+    add('thigh' + s, 'pelvis', th); add('calf' + s, 'thigh' + s, kn); add('foot' + s, 'calf' + s, an); add('ball' + s, 'foot' + s, ball); add('ball_end' + s, 'ball' + s, tip.lerp(ball, 0.12), false);
+    twists.push(['upperarm_twist_01' + s, 'upperarm' + s, ua.clone().lerp(fa, 0.22)], ['upperarm_twist_02' + s, 'upperarm' + s, ua.clone().lerp(fa, 0.5)],
+      ['lowerarm_twist_02' + s, 'lowerarm' + s, fa.clone().lerp(wr, 0.5)], ['lowerarm_twist_01' + s, 'lowerarm' + s, fa.clone().lerp(wr, 0.82)],
+      ['thigh_twist_01' + s, 'thigh' + s, th.clone().lerp(kn, 0.3)], ['calf_twist_01' + s, 'calf' + s, kn.clone().lerp(an, 0.7)]);
+  }
+  for (const t of twists) add(...t); // after the limbs, so each limb's first child is the next joint along the limb
+  const out = [], idx = new Map(); for (const [n, par, p, d] of list) { idx.set(n, out.length); out.push({ name: n, parent: par == null ? -1 : idx.get(par), p, deform: d !== false }); }
+  return out;
+}
+// Twist bones: the skin along a limb turns gradually instead of all at the joint (the forearm follows the wrist's turn a bit at a time,
+// the top of the upper arm and thigh hold back the limb's own roll). They follow automatically; you never pose them.
+function twistSetup(MM) {
+  const J = MM.joints, out = [];
+  J.forEach((j, i) => { const m = TWIST_RE.exec(j.name); if (!m || j.parent < 0) return; const L = j.parent, C = J.findIndex(c => c.parent === L && !TWIST_RE.test(c.name)); if (C < 0) return;
+    const a = J[L].p, ax = J[C].p.clone().sub(a), len = ax.length(); if (len < 1e-6) return; ax.divideScalar(len);
+    const t = Math.max(0, Math.min(1, j.p.clone().sub(a).dot(ax) / len)), counter = /^(upperarm|thigh)$/i.test(m[1]);
+    // forearm / calf: the driver is the hand / foot below; upper arm / thigh: the limb's own roll, held back near the top
+    const D = counter ? L : C;
+    if (D < 0) return; out.push({ i, L, C, D, ax, t, counter, f: counter ? Math.max(0, 1 - t / 0.9) * 0.9 : Math.min(0.9, t) }); });
+  return out;
+}
+const _twq = new T.Quaternion(), _twi = new T.Quaternion();
+function twistOf(q, ax, out) { const d = q.x * ax.x + q.y * ax.y + q.z * ax.z; out.set(ax.x * d, ax.y * d, ax.z * d, q.w); const l = Math.hypot(out.x, out.y, out.z, out.w); return l < 1e-9 ? out.identity() : out.set(out.x / l, out.y / l, out.z / l, out.w / l); }
+function twistDrive(MM) { if (!MM.twist || !MM.bones) return; for (const c of MM.twist) { const b = MM.bones[c.i]; if (!b) continue; twistOf(MM.bones[c.D].quaternion, c.ax, _twq); if (c.counter) _twq.invert(); b.quaternion.copy(_twi.identity()).slerp(_twq, c.f); } }
+function twistHook(MM) {
+  MM.twist = twistSetup(MM); if (!MM.twist.length || !MM.armature) return;
+  const arm = MM.armature; arm.updateMatrixWorld = function (force) { twistDrive(MM); T.Group.prototype.updateMatrixWorld.call(this, force); };
+}
+// After the automatic weights: each limb's skin is shared with its twist bones by how far along the limb it is
+function twistSplit(S_) {
+  const J = M.joints, cfg = twistSetup(M); if (!cfg.length) return; const P = M.topo.wPos, n = M.topo.nw;
+  const limbs = new Map(); for (const c of cfg) { let l = limbs.get(c.L); if (!l) limbs.set(c.L, l = { L: c.L, C: c.C, ax: c.ax, nodes: [] }); l.nodes.push([c.t, c.i]); }
+  for (const l of limbs.values()) { l.nodes.push([cfg.find(c => c.L === l.L).counter ? 0.92 : 0.1, l.L]); l.nodes.sort((a, b) => a[0] - b[0]); l.a = J[l.L].p; l.len = J[l.C].p.distanceTo(l.a); }
+  const add = [], hit = [];
+  for (let v = 0; v < n; v++) { const o = v * SLOTS; hit.length = 0;
+    for (let k = 0; k < SLOTS; k++) { const b = S_.b[o + k]; if (b >= 0 && limbs.has(b)) { hit.push([limbs.get(b), S_.w[o + k]]); S_.b[o + k] = -1; S_.w[o + k] = 0; } }
+    if (!hit.length) continue;
+    for (const [l, w] of hit) { const t = ((P[v * 3] - l.a.x) * l.ax.x + (P[v * 3 + 1] - l.a.y) * l.ax.y + (P[v * 3 + 2] - l.a.z) * l.ax.z) / l.len, N = l.nodes; add.length = 0;
+      if (t <= N[0][0]) add.push([N[0][1], 1]); else if (t >= N[N.length - 1][0]) add.push([N[N.length - 1][1], 1]);
+      else for (let q = 0; q < N.length - 1; q++) if (t >= N[q][0] && t <= N[q + 1][0]) { const u = (t - N[q][0]) / (N[q + 1][0] - N[q][0]), sm = u * u * (3 - 2 * u); add.push([N[q][1], 1 - sm], [N[q + 1][1], sm]); break; }
+      for (const [bb, x] of add) { if (x * w < 1e-4) continue; let slot = -1, free = -1; for (let q = 0; q < SLOTS; q++) { if (S_.b[o + q] === bb) slot = o + q; else if (S_.b[o + q] < 0 && free < 0) free = o + q; }
+        if (slot >= 0) S_.w[slot] += x * w; else { if (free < 0) { free = o; for (let q = 1; q < SLOTS; q++) if (S_.w[o + q] < S_.w[free]) free = o + q; } S_.b[free] = bb; S_.w[free] = x * w; } } }
+    sRenorm(S_, v); }
+}
+// The jaw: automatic weights can't tell the upper lip from the lower one, so the jaw takes the face below the mouth line,
+// found from the profile of the lips (the dip between them), in front of the ear. Everything above stays with the head.
+function jawSplit(S_) {
+  const J = M.joints, ji = J.findIndex(j => /^jaw$/i.test(j.name)); if (ji < 0) return; const hi = J[ji].parent; if (hi < 0) return;
+  const ce = J.findIndex(j => j.parent === ji), jaw = J[ji].p, chin = ce >= 0 ? J[ce].p : jaw.clone().add(new T.Vector3(0, -0.06, 0.08)), P = M.topo.wPos, n = M.topo.nw;
+  const sc = Math.max(0.3, jaw.distanceTo(chin) / 0.105), bin = 0.002 * sc, lo = chin.y + 0.5 * (jaw.y - chin.y), hiY = jaw.y + 0.012 * sc, prof = new Map();
+  for (let v = 0; v < n; v++) { const x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2]; if (Math.abs(x - jaw.x) > 0.006 * sc || y < lo || y > hiY || z < jaw.z) continue; const k = Math.round(y / bin); prof.set(k, Math.max(prof.get(k) ?? -Infinity, z)); }
+  const ks = [...prof.keys()].sort((a, b) => a - b); let ym = chin.y + 0.72 * (jaw.y - chin.y);
+  if (ks.length > 4) { let mn = Infinity; for (const k of ks.slice(1, -1)) mn = Math.min(mn, prof.get(k)); const run = ks.slice(1, -1).filter(k => prof.get(k) <= mn + 0.0005 * sc); if (run.length) ym = (run[0] + run[run.length - 1]) / 2 * bin; }
+  let zf = -Infinity; for (const [k, z] of prof) if (Math.abs(k * bin - ym) < 0.004 * sc) zf = Math.max(zf, z); if (!(zf > -Infinity)) zf = chin.z;
+  const ss = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  for (let v = 0; v < n; v++) { const o = v * SLOTS; let hs = -1; for (let k = 0; k < SLOTS; k++) if (S_.b[o + k] === hi) hs = o + k; if (hs < 0) continue;
+    // sharp at the lips' front, softer inside the mouth and toward the cheeks so those stretch evenly
+    const depth = Math.max(0, zf - P[v * 3 + 2]), half = Math.min(0.02 * sc, 0.0025 * sc + 0.45 * depth);
+    const f = ss(ym + half, ym - half, P[v * 3 + 1] + 0.001 * sc) * ss(jaw.z - 0.012 * sc, jaw.z + 0.012 * sc, P[v * 3 + 2]); if (f < 1e-3) continue;
+    const x = S_.w[hs] * f; S_.w[hs] -= x; let js = -1, free = -1; for (let k = 0; k < SLOTS; k++) { if (S_.b[o + k] === ji) js = o + k; else if (S_.b[o + k] < 0 && free < 0) free = o + k; }
+    if (js >= 0) S_.w[js] += x; else if (free >= 0) { S_.b[free] = ji; S_.w[free] = x; } else S_.w[hs] += x; sRenorm(S_, v); }
+  M._mouthY = ym;
+}
 // ======================================================================================= BVH import + free motion-capture library
 // BVH is the plain-text mocap format (Blender: File → Import → Motion Capture). The library is 57 clips from the CMU Graphics Lab
 // Motion Capture Database (free to use, no restrictions), cut to 30 fps. Each one lands on your character as a new NLA action.
@@ -2963,7 +3059,7 @@ async function importAnimFiles(files) { // several Mixamo / BVH / GLB downloads 
       else if (/\.fbx$/i.test(f.name)) n = await importFbx(await f.arrayBuffer(), name, { animOnly: true, quiet: true });
       else if (/\.(glb|gltf)$/i.test(f.name)) { const ab = await f.arrayBuffer(), g = await new Promise((res, rej) => new T.GLTFLoader().parse(ab, '', res, rej)); n = g.animations && g.animations.length ? await importGltfAnimated(g, name, { animOnly: true, quiet: true }) : 0; }
       if (n) { added++; bones = Math.max(bones, n); } else bad.push(f.name); } catch (e) { console.error(e); bad.push(f.name); } }
-  refresh(); toast(added ? `Added ${added} animation${added > 1 ? 's' : ''} to NLA (${bones} of your ${M.bones.length} bones follow).${bad.length ? ' Skipped: ' + bad.join(', ') + '.' : ''} Press Play.` : 'None of those files had an animation that fits this rig.');
+  refresh(); toast(added ? `Added ${added} animation${added > 1 ? 's' : ''} to NLA (${bones} of your ${M.joints.filter(j => j.deform).length} bones follow).${bad.length ? ' Skipped: ' + bad.join(', ') + '.' : ''} Press Play.` : 'None of those files had an animation that fits this rig.');
 }
 // ======================================================================================= Bake normal map (Blender: Bake → Normal, Selected to Active)
 // The detailed mesh is drawn into the low mesh's UV layout on the GPU: every detailed vertex is pinned to the closest spot on the
@@ -3174,6 +3270,13 @@ function offerDecimate(name) { if (!M || M.topo.nt <= SCULPT_COMFORT * 1.2) retu
 // Mixamo / common rig names → PocketSculpt's rig template names (character's left = _L)
 const RIG_ALIAS = { hips: 'hips', pelvis: 'hips', spine: 'spine', spine01: 'spine', spine2: 'chest', spine02: 'chest', chest: 'chest', upperchest: 'chest', neck: 'neck', head: 'head', headtop_end: 'head_end', headtopend: 'head_end' };
 for (const [side, S] of [['left', '_l'], ['right', '_r']]) Object.assign(RIG_ALIAS, { [side + 'shoulder']: 'shoulder' + S, [side + 'arm']: 'upperarm' + S, [side + 'upperarm']: 'upperarm' + S, [side + 'forearm']: 'forearm' + S, [side + 'lowerarm']: 'forearm' + S, [side + 'hand']: 'hand' + S, [side + 'upleg']: 'thigh' + S, [side + 'upperleg']: 'thigh' + S, [side + 'thigh']: 'thigh' + S, [side + 'leg']: 'shin' + S, [side + 'lowerleg']: 'shin' + S, [side + 'calf']: 'shin' + S, [side + 'foot']: 'foot' + S, [side + 'toebase']: 'toe' + S, [side + 'toe']: 'toe' + S });
+// Unreal-style names (clavicle, lowerarm, calf, ball, neck_01) and fingers (Mixamo LeftHandIndex1, Unreal index_01_l, PocketSculpt finger2_1_L)
+Object.assign(RIG_ALIAS, { neck01: 'neck' });
+for (const [side, s] of [['left', '_l'], ['right', '_r']]) { Object.assign(RIG_ALIAS, { ['clavicle' + s]: 'shoulder' + s, ['lowerarm' + s]: 'forearm' + s, ['calf' + s]: 'shin' + s, ['ball' + s]: 'toe' + s });
+  ['thumb', 'index', 'middle', 'ring', 'pinky'].forEach((fn, i) => { for (let k = 1; k <= 4; k++) { const key = fn + k + s; RIG_ALIAS[side + 'hand' + fn + k] = key; RIG_ALIAS['finger' + (i + 1) + '_' + k + s] = key; RIG_ALIAS[k < 4 ? fn + '_0' + k + s : fn + '_end' + s] = key; } }); }
+// a spine of 3–5 numbered bones (Unreal spine_01…spine_05): the first is the spine, the last is the chest, the ones between share the bend
+function rigKeys(names) { const keys = names.map(rigKey), sp = []; names.forEach((n, i) => { const m = /^spine_?0?(\d)$/.exec(boneKey(n)); if (m) sp.push([+m[1], i]); });
+  if (sp.length >= 3) { sp.sort((a, b) => a[0] - b[0]); sp.forEach(([k, i], q) => keys[i] = q === 0 ? 'spine' : q === sp.length - 1 ? 'chest' : 'spine_mid' + k); } return keys; }
 const rigKey = n => { const k = boneKey(n); return RIG_ALIAS[k] || RIG_ALIAS[k.replace(/_/g, '')] || k; };
 const boneKey = n => String(n || '').replace(/^.*[:|]/, '').replace(/^mixamorig_?/i, '').replace(/[.:\/\[\]\s]/g, '_').toLowerCase();
 function fbxFixMaterials(root) { // FBX gives Phong/Lambert; the app works with Standard (Blender's Principled)
@@ -3185,13 +3288,15 @@ function fbxFixMaterials(root) { // FBX gives Phong/Lambert; the app works with 
 function fbxClipToChannels(root, clip, fbxBones, map, scale, restWorld) {
   const mixer = new T.AnimationMixer(root), act = mixer.clipAction(clip); act.setLoop(T.LoopOnce, 1); act.clampWhenFinished = true; act.play(); // the last frame stays the last pose, not a jump back to the first
   const nf = Math.max(1, Math.round(clip.duration * 24)), ch = new Map(), keys = (p) => { let c = ch.get(p); if (!c) ch.set(p, c = { keys: [] }); return c.keys; };
-  const qW = new T.Quaternion(), d = [], tmp = new T.Quaternion(), pos = new T.Vector3(), root0 = map.find(m => m.appParent < 0);
+  const qW = new T.Quaternion(), d = [], tmp = new T.Quaternion(), tmp2 = new T.Quaternion(), pos = new T.Vector3(), root0 = map.find(m => m.appParent < 0);
   for (let f = 0; f <= nf; f++) {
     mixer.setTime(Math.min(clip.duration - 1e-4, f / 24)); root.updateMatrixWorld(true);
     for (const m of map) { fbxBones[m.fbx].getWorldQuaternion(qW); d[m.app] = qW.clone().multiply(restWorld[m.fbx].q.clone().invert()).multiply(m.rc || new T.Quaternion()); }
-    for (const m of map) { const q = m.appParent >= 0 && d[m.appParent] ? tmp.copy(d[m.appParent]).invert().multiply(d[m.app]) : tmp.copy(d[m.app]); q.normalize();
-      const prev = keys(chPath(m.name, 'q', 0)).length ? keys(chPath(m.name, 'q', 0)).at(-1).v * q.w + keys(chPath(m.name, 'q', 1)).at(-1).v * q.x + keys(chPath(m.name, 'q', 2)).at(-1).v * q.y + keys(chPath(m.name, 'q', 3)).at(-1).v * q.z : 1;
-      const sg = prev < 0 ? -1 : 1; [q.w, q.x, q.y, q.z].forEach((v, k) => keys(chPath(m.name, 'q', k)).push({ f, v: v * sg, ip: 'linear', ht: 'vector', hl: [-1, 0], hr: [1, 0] })); }
+    for (const m of map) { let q = m.appParent >= 0 && d[m.appParent] ? tmp.copy(d[m.appParent]).invert().multiply(d[m.app]) : tmp.copy(d[m.app]); q.normalize();
+      const part = m.inter ? tmp2.identity().slerp(q, 1 / (m.inter.length + 1)) : q;
+      const prev = keys(chPath(m.name, 'q', 0)).length ? keys(chPath(m.name, 'q', 0)).at(-1).v * part.w + keys(chPath(m.name, 'q', 1)).at(-1).v * part.x + keys(chPath(m.name, 'q', 2)).at(-1).v * part.y + keys(chPath(m.name, 'q', 3)).at(-1).v * part.z : 1;
+      const sg = prev < 0 ? -1 : 1;
+      for (const bn of m.inter ? [...m.inter, m.name] : [m.name]) [part.w, part.x, part.y, part.z].forEach((v, k) => keys(chPath(bn, 'q', k)).push({ f, v: v * sg, ip: 'linear', ht: 'vector', hl: [-1, 0], hr: [1, 0] })); }
     if (root0) { fbxBones[root0.fbx].getWorldPosition(pos); pos.sub(restWorld[root0.fbx].p).multiplyScalar(scale); [pos.x, pos.y, pos.z].forEach((v, k) => keys(chPath(root0.name, 'l', k)).push({ f, v, ip: 'linear', ht: 'vector', hl: [-1, 0], hr: [1, 0] })); }
   }
   mixer.stopAllAction(); mixer.uncacheRoot(root); for (const c of ch.values()) fcHandles(c);
@@ -3212,25 +3317,26 @@ function rigRoles(J) { // J: [{ p: Vector3, parent }] → { role: index }
     while (sp.length > 1 && zero(sp[0])) sp.shift(); R.spine = sp[0]; const chest = kids[i].length >= 2 ? i : sp[sp.length - 1]; if (chest !== sp[0]) R.chest = chest;
     const ck = kids[chest].slice(), neck = ck.sort((a, b) => (Math.abs(J[a].p.x - J[chest].p.x) - stat(a).maxY) - (Math.abs(J[b].p.x - J[chest].p.x) - stat(b).maxY))[0];
     if (neck !== undefined && kids[chest].length >= 2) { const nc = chain(neck); R.neck = nc[0]; if (nc[1] !== undefined) R.head = nc[1]; if (nc[2] !== undefined) R.head_end = nc[2]; if (nc.length === 1) { R.head = nc[0]; delete R.neck; } }
-    for (const a of kids[chest].filter(c => c !== neck)) { const S = J[a].p.x + (J[chain(a).at(-1)].p.x - J[a].p.x) >= J[chest].p.x ? '_l' : '_r', c = chain(a, i => kids[i].length >= 2); // stop at the hand (fingers fan out)
+    for (const a of kids[chest].filter(c => c !== neck)) { const S = J[a].p.x + (J[chain(a).at(-1)].p.x - J[a].p.x) >= J[chest].p.x ? '_l' : '_r', c = chain(a, i => { const nl = kids[i].filter(k => kids[k].length); return (nl.length || kids[i].length) >= 2; }); // stop at the hand (fingers fan out); leaf twist bones don't count
       const hand = c.length - 1; R['hand' + S] = c[hand]; if (hand - 1 >= 0) R['forearm' + S] = c[hand - 1]; if (hand - 2 >= 0) R['upperarm' + S] = c[hand - 2]; if (hand - 3 >= 0) R['shoulder' + S] = c[hand - 3];
       if (kids[c[hand]].length < 2 && c.length >= 3 && hand >= 3) { /* chain ended without fingers: fine as is */ } } }
   return R;
 }
 function fbxRestWorld(bones) { return bones.map(b => { b.updateMatrixWorld(true); return { q: b.getWorldQuaternion(new T.Quaternion()), p: b.getWorldPosition(new T.Vector3()) }; }); }
 function fbxApplyClips(root, clips, fbxBones, restWorld, scale, name) {
-  const appIdx = new Map(M.bones.map((b, i) => [rigKey(b.name), i])), map = [], used = new Set();
-  fbxBones.forEach((b, i) => { const a = appIdx.get(rigKey(b.name)); if (a !== undefined && !used.has(a)) { used.add(a); map.push({ fbx: i, app: a, name: M.bones[a].name }); } });
+  const appKey = rigKeys(M.bones.map(b => b.name)), fbxKey = rigKeys(fbxBones.map(b => b.name)), appIdx = new Map(appKey.map((k, i) => [k, i])), map = [], used = new Set();
+  fbxBones.forEach((b, i) => { const a = appIdx.get(fbxKey[i]); if (a !== undefined && !used.has(a)) { used.add(a); map.push({ fbx: i, app: a, name: M.bones[a].name }); } });
   // names didn't tell us enough (your own rig: bone_5_R…): match the rest by skeleton shape
   if (map.length < 10) { const JA = M.joints.map(j => ({ p: j.p, parent: j.parent })), bi = new Map(fbxBones.map((b, i) => [b, i])), JF = fbxBones.map((b, i) => ({ p: restWorld[i].p, parent: bi.has(b.parent) ? bi.get(b.parent) : -1 }));
     const ra = rigRoles(JA), rf = rigRoles(JF), usedF = new Set(map.map(m => m.fbx)); let byShape = 0;
     for (const role in ra) { const a = ra[role], f = rf[role]; if (f === undefined || used.has(a) || usedF.has(f)) continue; used.add(a); usedF.add(f); map.push({ fbx: f, app: a, name: M.bones[a].name }); byShape++; }
     M._mapByShape = byShape; } else M._mapByShape = 0;
   if (!map.length) return 0;
-  const mapped = new Set(map.map(m => m.app)); map.forEach(m => { let p = M.joints[m.app].parent; while (p >= 0 && !mapped.has(p)) p = M.joints[p].parent; m.appParent = p; });
+  const mapped = new Set(map.map(m => m.app)); map.forEach(m => { let p = M.joints[m.app].parent; const inter = []; while (p >= 0 && !mapped.has(p)) { inter.unshift(p); p = M.joints[p].parent; } m.appParent = p;
+    m.inter = inter.length && inter.every(i => /spine|neck|chest/i.test(M.joints[i].name)) && /spine|neck|chest|head/i.test(M.joints[m.app].name) ? inter.map(i => M.joints[i].name) : null; }); // spine bones the animation doesn't have share the bend
   // rest-pose correction: a T-pose animation on an A-pose body — each bone points the way the source bone points, not just turns by the same amount
   const byApp = new Map(map.map(m => [m.app, m])), kids = a => map.filter(c => c.appParent === a);
-  const prefer = m => { const ks = kids(m.app); if (!ks.length) return null; const nm = M.bones[m.app].name.toLowerCase(), want = { hips: 'spine', spine: 'chest', chest: 'neck', neck: 'head', head: 'head_end' }[rigKey(nm)]; return ks.find(c => rigKey(M.bones[c.app].name) === want) || (ks.length === 1 ? ks[0] : null); };
+  const prefer = m => { const ks = kids(m.app); if (!ks.length) return null; const want = { hips: 'spine', spine: 'chest', chest: 'neck', neck: 'head', head: 'head_end' }[appKey[m.app]]; return ks.find(c => appKey[c.app] === want) || (ks.length === 1 ? ks[0] : null); };
   for (const m of map) { const c = prefer(m); m.rc = new T.Quaternion(); if (!c) continue;
     const da = M.joints[c.app].p.clone().sub(M.joints[m.app].p), df = restWorld[c.fbx].p.clone().sub(restWorld[m.fbx].p); if (da.lengthSq() < 1e-12 || df.lengthSq() < 1e-12) continue; m.rc.setFromUnitVectors(da.normalize(), df.normalize()); }
   for (const m of map) if (!prefer(m) && m.appParent >= 0 && byApp.get(m.appParent)) m.rc.copy(byApp.get(m.appParent).rc); // hands, feet, head follow their parent's alignment
@@ -3239,7 +3345,7 @@ function fbxApplyClips(root, clips, fbxBones, restWorld, scale, name) {
     A.actions.push({ name: nm, ch: cloneCh(ch) }); if (!first) first = { ch, frames, nm }; });
   if (first) { A.ch = cloneCh(first.ch); A.len = Math.max(A.len, first.frames); A.activeAction = A.actions.length - clips.length; setFrame(0); }
   if (before && typeof nlaCommit === 'function') try { nlaCommit(before, 'Imported animation'); } catch (e) {}
-  return map.length;
+  return map.filter(m => M.joints[m.app].deform).length + map.reduce((a, m) => a + (m.inter ? m.inter.length : 0), 0) + ((M.twist || []).length); // matched bones, the spine bones between them, and twist bones that follow
 }
 let FBX_ANIM_ONLY = false;
 async function importFbx(buf, name, opts = {}) { const root = new T.FBXLoader().parse(buf, ''); fbxFixMaterials(root); return importRigged(root, name, opts, o => importFbx(buf, name, o), 'FBX'); }
@@ -3265,7 +3371,7 @@ async function importRigged(root, name, opts, again, kind) { root.updateMatrixWo
     const la = legLen(ra, i => M.joints[i].p), lf = legLen(rf, i => restWorld[i].p), ha = ra.hips !== undefined ? M.joints[ra.hips].p.y : 0, hf = rf.hips !== undefined ? restWorld[rf.hips].p.y : 0;
     const scale = la > 0 && lf > 0 ? la / lf : ha > 0 && hf > 0 ? ha / hf : 1;
     if (mode !== 'pose') setMode('pose'); const n = fbxApplyClips(root, clips, bones, restWorld, scale, name);
-    if (!opts.quiet) toast(n ? `Added ${clips.length} animation${clips.length > 1 ? 's' : ''} from ${name}: ${n} of your ${M.bones.length} bones follow it${M._mapByShape ? ' (' + M._mapByShape + ' matched by skeleton shape)' : ''}. Press Play.` : 'Couldn’t match this animation’s skeleton to your rig. It needs hips, a spine, two legs and two arms.'); refresh(); return n;
+    if (!opts.quiet) toast(n ? `Added ${clips.length} animation${clips.length > 1 ? 's' : ''} from ${name}: ${n} of your ${M.joints.filter(j => j.deform).length} bones follow it${M._mapByShape ? ' (' + M._mapByShape + ' matched by skeleton shape)' : ''}. Press Play.` : 'Couldn’t match this animation’s skeleton to your rig. It needs hips, a spine, two legs and two arms.'); refresh(); return n;
   }
   const h0 = (() => { const b = new T.Box3().setFromObject(root); return b.max.y - b.min.y; })();
   importScene(root, name); // mesh, skeleton, weights, materials (same path as GLB)
@@ -4383,7 +4489,7 @@ async function exportSceneGlb() {
     for (const o of live) withObj(o, () => { const name = uname(o.name), wrap = new T.Group(); wrap.name = name; root.add(wrap); const mat = sceneExportMat(M), cl = M.phys && M.phys.type === 'cloth' && M.phys.cache ? M.phys.cache : null, info = { o, wrap, bones: null, cloth: null };
       const mk = M.geo.attributes.mask, gg = M.geo; if (mk) { gg.deleteAttribute('mask'); undo.push(() => gg.setAttribute('mask', mk)); }
       if (M.bones && M.skinned && !cl) { const sk = M.skinned, arm = M.armature, pS = sk.parent, pA = arm.parent, oldMat = sk.material, oldNames = M.bones.map(b => b.name), oldSk = sk.name;
-        const bl = M.bones; info.rename = () => bl.forEach(b => b.name = name + '_' + b.name); /* after sampling: channels are found by bone name */ sk.name = name + '_mesh'; sk.material = mat; wrap.add(arm); wrap.add(sk); undo.push(() => { bl.forEach((b, i) => b.name = oldNames[i]); sk.name = oldSk; sk.material = oldMat; pS ? pS.add(sk) : sk.removeFromParent(); pA ? pA.add(arm) : arm.removeFromParent(); });
+        const bl = M.bones; info.rename = () => { if (live.filter(x => x.M && x.M.bones).length > 1) bl.forEach(b => b.name = name + '_' + b.name); }; /* after sampling: channels are found by bone name. One rig keeps its bone names as they are (Unreal, Unity, Blender match them); several get the object's name in front so they stay apart */ sk.name = name + '_mesh'; sk.material = mat; wrap.add(arm); wrap.add(sk); undo.push(() => { bl.forEach((b, i) => b.name = oldNames[i]); sk.name = oldSk; sk.material = oldMat; pS ? pS.add(sk) : sk.removeFromParent(); pA ? pA.add(arm) : arm.removeFromParent(); });
         info.bones = M.bones; }
       else { const geo = cl ? M.geo.clone() : M.geo, mesh = new T.Mesh(geo, mat); mesh.name = name + '_mesh'; wrap.add(mesh);
         if (cl && anim) { const t_ = M.topo, nf = cl.frames.length, step = Math.max(1, Math.ceil(nf / 60)), idx = []; for (let k = 0; k < nf; k += step) idx.push(k); if (idx[idx.length - 1] !== nf - 1) idx.push(nf - 1);
