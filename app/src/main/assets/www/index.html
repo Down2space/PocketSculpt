@@ -1247,7 +1247,7 @@ async function solveWeights(progress) {
     if (!f && cb[o] >= 0) { S_.b[so] = cb[o]; S_.w[so] = 1; }
     sRenorm(S_, v);
   }
-  twistSplit(S_); jawSplit(S_); return S_;
+  twistSplit(S_); headRigid(S_); jawSplit(S_); return S_;
 }
 let binding = false;
 async function startBind() {
@@ -3002,6 +3002,17 @@ function jawSplit(S_) {
     const x = S_.w[hs] * f; S_.w[hs] -= x; let js = -1, free = -1; for (let k = 0; k < SLOTS; k++) { if (S_.b[o + k] === ji) js = o + k; else if (S_.b[o + k] < 0 && free < 0) free = o + k; }
     if (js >= 0) S_.w[js] += x; else if (free >= 0) { S_.b[free] = ji; S_.w[free] = x; } else S_.w[hs] += x; sRenorm(S_, v); }
   M._mouthY = ym;
+}
+// The skull moves as one piece: above the head joint every vertex goes fully to the head (eyelids, eye sockets, ears, scalp),
+// blending into the neck just below it. Without this the thin eyelid layers can pick up different neck weights and pull apart.
+function headRigid(S_) {
+  const J = M.joints, hi = J.findIndex(j => /^head$/i.test(j.name)); if (hi < 0 || J[hi].parent < 0) return;
+  const hd = J[hi].p, te = J.findIndex(j => j.parent === hi && !/^jaw/i.test(j.name)), sc = te >= 0 ? Math.max(0.3, (J[te].p.y - hd.y) / 0.125) : 1;
+  const lo = hd.y - 0.035 * sc, hiY = hd.y + 0.02 * sc, P = M.topo.wPos, n = M.topo.nw, keep = new Set([hi]); J.forEach((j, i) => { if (/^jaw/i.test(j.name) || /eye/i.test(j.name)) keep.add(i); });
+  for (let v = 0; v < n; v++) { const y = P[v * 3 + 1]; if (y <= lo) continue; const t = Math.min(1, (y - lo) / (hiY - lo)), f = t * t * (3 - 2 * t), o = v * SLOTS; let moved = 0, hs = -1;
+    for (let k = 0; k < SLOTS; k++) { const b = S_.b[o + k]; if (b === hi) hs = o + k; else if (b >= 0 && !keep.has(b)) { const x = S_.w[o + k] * f; S_.w[o + k] -= x; moved += x; } }
+    if (moved < 1e-5) continue; if (hs < 0) { for (let k = 0; k < SLOTS; k++) if (S_.b[o + k] < 0) { hs = o + k; S_.b[hs] = hi; S_.w[hs] = 0; break; } if (hs < 0) { hs = o; for (let k = 1; k < SLOTS; k++) if (S_.w[o + k] < S_.w[hs]) hs = o + k; S_.b[hs] = hi; S_.w[hs] = 0; } }
+    S_.w[hs] += moved; sRenorm(S_, v); }
 }
 // ======================================================================================= BVH import + free motion-capture library
 // BVH is the plain-text mocap format (Blender: File → Import → Motion Capture). The library is 57 clips from the CMU Graphics Lab
