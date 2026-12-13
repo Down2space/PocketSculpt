@@ -307,13 +307,30 @@ function weldNormal(t, w) {
   }
   const l = Math.hypot(x, y, z) || 1; t.wNrm[w * 3] = x / l; t.wNrm[w * 3 + 1] = y / l; t.wNrm[w * 3 + 2] = z / l;
 }
-function buildMirror(t) {
+// ---- the model's own mirror line. A body made by AI or imported may sit a little to one side of x = 0;
+// strokes mirror through the middle of the body instead, found by matching the left side against the right.
+function symCentreX(P, n) {
+  if (n < 50) return 0; let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+  for (let i = 0; i < n; i++) { const x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; if (z < z0) z0 = z; if (z > z1) z1 = z; }
+  const diag = Math.hypot(x1 - x0, y1 - y0, z1 - z0) || 1, cs = diag / 80, inv = 1 / cs, grid = new Map(), key = (a, b, c) => a + ',' + b + ',' + c;
+  for (let i = 0; i < n; i++) { const k = key(Math.floor(P[i * 3] * inv), Math.floor(P[i * 3 + 1] * inv), Math.floor(P[i * 3 + 2] * inv)); let l = grid.get(k); if (!l) grid.set(k, l = []); l.push(i); }
+  const step = Math.max(1, Math.floor(n / 2500)), cap = cs * 1.5;
+  const cost = sx => { let s = 0, m = 0; for (let i = 0; i < n; i += step) { const qx = 2 * sx - P[i * 3], qy = P[i * 3 + 1], qz = P[i * 3 + 2], cx = Math.floor(qx * inv), cy = Math.floor(qy * inv), cz = Math.floor(qz * inv); let bd = cap * cap;
+      for (let a = cx - 1; a <= cx + 1; a++) for (let b = cy - 1; b <= cy + 1; b++) for (let c = cz - 1; c <= cz + 1; c++) { const l = grid.get(key(a, b, c)); if (l) for (const j of l) { const d = (P[j * 3] - qx) ** 2 + (P[j * 3 + 1] - qy) ** 2 + (P[j * 3 + 2] - qz) ** 2; if (d < bd) bd = d; } }
+      s += Math.sqrt(bd); m++; } return s / m; };
+  const c0 = (x0 + x1) / 2, span = Math.max(cs, (x1 - x0) * 0.08); let best = 0, bc = cost(0);
+  for (let k = 0; k <= 40; k++) { const sx = c0 - span + 2 * span * k / 40, c = cost(sx); if (c < bc) { bc = c; best = sx; } }
+  const fine = span / 20; for (let k = -10; k <= 10; k++) { const sx = best + fine * k / 10, c = cost(sx); if (c < bc) { bc = c; best = sx; } }
+  // only move the line when the body clearly mirrors better there (a lopsided pose keeps x = 0)
+  return Math.abs(best) > cs * 0.02 && bc < cost(0) * 0.7 ? best : 0;
+}
+function buildMirror(t, sx = 0) {
   const tol = Math.max(t.avgEdge * 0.05, 1e-6), inv = 1 / tol, grid = new Map(), P = t.wPos;
   const key = (x, y, z) => x + ',' + y + ',' + z;
   for (let w = 0; w < t.nw; w++) { const k = key(Math.floor(P[w * 3] * inv), Math.floor(P[w * 3 + 1] * inv), Math.floor(P[w * 3 + 2] * inv)); let l = grid.get(k); if (!l) grid.set(k, l = []); l.push(w); }
   const mirror = new Int32Array(t.nw).fill(-1); let paired = 0;
   for (let w = 0; w < t.nw; w++) {
-    const qx = -P[w * 3], qy = P[w * 3 + 1], qz = P[w * 3 + 2], cx = Math.floor(qx * inv), cy = Math.floor(qy * inv), cz = Math.floor(qz * inv);
+    const qx = 2 * sx - P[w * 3], qy = P[w * 3 + 1], qz = P[w * 3 + 2], cx = Math.floor(qx * inv), cy = Math.floor(qy * inv), cz = Math.floor(qz * inv);
     let best = -1, bd = tol * tol;
     for (let x = cx - 1; x <= cx + 1; x++) for (let y = cy - 1; y <= cy + 1; y++) for (let z = cz - 1; z <= cz + 1; z++) {
       const l = grid.get(key(x, y, z)); if (!l) continue;
@@ -413,7 +430,7 @@ function setModel(geo, materials, joints, splitWeights, name, extra = {}) {
 function placeFloor() { if (!M) return; const b = new T.Box3(); const list = SCN.objs.length ? SCN.objs.filter(o => !o.hidden && o.M).map(o => o.M) : []; if (!list.includes(M)) list.push(M); for (const m of list) b.union(new T.Box3().setFromBufferAttribute(m.geo.attributes.position)); floor.position.set((b.min.x + b.max.x) / 2, b.min.y - 0.002, (b.min.z + b.max.z) / 2); floor.scale.setScalar(Math.max(0.4, b.getSize(new T.Vector3()).length() * 0.35)); }
 function rebuildTopology() {
   M.topo = buildTopo(M.geo);
-  const mm = buildMirror(M.topo); M.mirror = mm.mirror; M.mirrorOK = mm.ok;
+  if (M.symX == null) M.symX = symCentreX(M.topo.wPos, M.topo.nw); const mm = buildMirror(M.topo, M.symX); M.mirror = mm.mirror; M.mirrorOK = mm.ok;
   M.grid = new TriGrid(); M.grid.build(M.topo.wPos, M.topo.tris); M.gridDirty = false;
   const C = M.geo.attributes.color.array, t = M.topo; M.wCol = new Float32Array(t.nw * 3);
   for (let w = 0; w < t.nw; w++) { const v = t.wHead[w]; M.wCol[w * 3] = C[v * 3]; M.wCol[w * 3 + 1] = C[v * 3 + 1]; M.wCol[w * 3 + 2] = C[v * 3 + 2]; }
@@ -495,7 +512,7 @@ function maskDab(c, r) {
 // ---- symmetry (Blender: X/Y/Z mirror + radial). Exact vertex twins are used when the mesh pairs up and only X is on.
 const vertexMirror = () => S.mirror && M && M.mirrorOK && !S.symY && !S.symZ && S.radial <= 1 && !S.dyntopo;
 let SYM_O = [0, 0, 0];
-function symOrigin() { const b = new T.Box3().setFromBufferAttribute(M.geo.attributes.position), c = b.getCenter(new T.Vector3()); SYM_O = [0, c.y, c.z]; }
+function symOrigin() { const b = new T.Box3().setFromBufferAttribute(M.geo.attributes.position), c = b.getCenter(new T.Vector3()); SYM_O = [M.symX || 0, c.y, c.z]; }
 function symXforms(xOn = S.mirror) {
   const out = [], R = Math.max(1, Math.round(S.radial));
   for (const sx of xOn ? [1, -1] : [1]) for (const sy of S.symY ? [1, -1] : [1]) for (const sz of S.symZ ? [1, -1] : [1]) for (let k = 0; k < R; k++) {
@@ -509,8 +526,8 @@ function symXforms(xOn = S.mirror) {
 }
 // kept for paint / weights code paths written for X-only stroke mirroring
 const strokeMirror = on => on && M && !M.mirrorOK;
-const mx = c => [-c[0], c[1], c[2]];
-const farFromCentre = (c, r) => Math.abs(c[0]) > r * 0.05;
+const mx = c => [2 * ((M && M.symX) || 0) - c[0], c[1], c[2]];
+const farFromCentre = (c, r) => Math.abs(c[0] - ((M && M.symX) || 0)) > r * 0.05;
 const near = (a, b, r) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < r * 0.05;
 function dabSym(c, n, r) { const d0 = B.dir; dab(c, n, r); for (const X of symXforms()) { const q = X.p(c); if (near(q, c, r)) continue; B.dir = X.v(d0); dab(q, X.v(n), r); } B.dir = d0; }
 function maskSym(c, r) { maskDab(c, r); for (const X of symXforms()) { const q = X.p(c); if (!near(q, c, r)) maskDab(q, r); } }
@@ -2666,7 +2683,7 @@ async function glbBase(b) {
   const g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(pos, 3)); g.setIndex(new T.BufferAttribute(Uint32Array.from(new Uint16Array(u8(d.idx).buffer)), 1));
   g.computeBoundingBox(); const bb = g.boundingBox, sc = b.height / (bb.max.y - bb.min.y), c = bb.getCenter(new T.Vector3());
   // centre on the body's own middle (median x), not the bounding box, so a side bun or a tail doesn't shift the mirror plane
-  const xs = []; for (let i = 0; i < pos.length; i += 3) xs.push(pos[i]); xs.sort((a, b) => a - b); c.x = xs[xs.length >> 1];
+  c.x = symCentreX(pos, pos.length / 3); // the body's own mirror line (a side bun or a tail doesn't move it)
   g.translate(-c.x, -bb.min.y, -c.z); g.scale(sc, sc, sc); g.computeVertexNormals(); return g;
 }
 let creating = null, building = false;
