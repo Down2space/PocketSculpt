@@ -19,6 +19,7 @@ html,body{height:100%;margin:0;overflow:hidden;background:var(--bg);color:var(--
 #overlay{position:absolute;inset:0;pointer-events:none;width:100%;height:100%}
 .top{position:relative;z-index:2;display:flex;align-items:center;gap:6px;padding:calc(env(safe-area-inset-top,0px) + 8px) max(10px,env(safe-area-inset-right,0px)) 6px max(10px,env(safe-area-inset-left,0px));pointer-events:none}
 .top>*{pointer-events:auto}
+.mocaplist .chip small{margin-left:8px;color:var(--dim);font-size:13px}a.chip{text-decoration:none}
 .chip{height:44px;min-width:44px;padding:0 14px;flex:none;display:flex;align-items:center;justify-content:center;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font:inherit;font-size:15px;white-space:nowrap;cursor:pointer}
 .chip:active{background:rgba(60,62,68,.95)}
 .chip.on{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:700}
@@ -126,7 +127,7 @@ input.name{height:44px;flex:1;min-width:110px;border-radius:12px;border:1px soli
     <div class="tabs" id="tabs"></div>
   </div>
 </div>
-<input type="file" id="file" accept=".glb,.gltf,.fbx,model/gltf-binary,application/octet-stream" hidden>
+<input type="file" id="file" accept=".glb,.gltf,.fbx,.bvh,model/gltf-binary,application/octet-stream" multiple hidden>
 
 <script src="android.js"></script>
 <script src="lib/three.min.js"></script>
@@ -135,6 +136,7 @@ input.name{height:44px;flex:1;min-width:110px;border-radius:12px;border:1px soli
 <script src="lib/NURBSUtils.js"></script>
 <script src="lib/NURBSCurve.js"></script>
 <script src="lib/FBXLoader.js"></script>
+<script src="lib/BVHLoader.js"></script>
 <script src="lib/GLTFExporter.js"></script>
 <script src="lib/RoomEnvironment.js"></script>
 <script src="lib/fflate.min.js"></script>
@@ -2905,6 +2907,64 @@ function deleteButton(r, after) { const del = document.createElement('span'); de
   return del; }
 
 // ======================================================================================= GLB import / export
+// ======================================================================================= BVH import + free motion-capture library
+// BVH is the plain-text mocap format (Blender: File → Import → Motion Capture). The library is 57 clips from the CMU Graphics Lab
+// Motion Capture Database (free to use, no restrictions), cut to 30 fps. Each one lands on your character as a new NLA action.
+const MOCAP_CATS = [['move', 'Movement'], ['sword', 'Sword'], ['fight', 'Unarmed'], ['fun', 'Everyday & fun']];
+let MOCAP_INDEX = null, MOCAP_CAT = 'move', MOCAP_INPLACE = false;
+function bvhRoot(text, inPlace) {
+  const r = new T.BVHLoader().parse(text), bones = r.skeleton.bones, hips = bones[0], clip = r.clip, root = new T.Group(); root.add(hips);
+  for (const t of clip.tracks) t.name = t.name.replace(/^\.bones\[([^\]]+)\]/, '$1'); // the loader binds to a SkinnedMesh's skeleton; ours animates the bones by name
+  const pt = clip.tracks.find(t => t.name === hips.name + '.position');
+  // the rest pose stands on the floor where the take starts, so the clip moves the character from where it is, not from the lab's origin
+  root.updateMatrixWorld(true); const h0 = hips.getWorldPosition(new T.Vector3()); let minY = 0; for (const b of bones) minY = Math.min(minY, b.getWorldPosition(new T.Vector3()).y - h0.y);
+  if (pt) { const v = pt.values, n = v.length / 3; hips.position.set(v[0], -minY, v[2]);
+    if (inPlace && n > 1) { const dx = v[(n - 1) * 3] - v[0], dz = v[(n - 1) * 3 + 2] - v[2]; for (let i = 0; i < n; i++) { v[i * 3] -= dx * i / (n - 1); v[i * 3 + 2] -= dz * i / (n - 1); } } }
+  root.animations = [clip]; return root;
+}
+async function importBvh(text, name, opts = {}) {
+  const root = bvhRoot(text, opts.inPlace ?? MOCAP_INPLACE); root.animations[0].name = name;
+  return importRigged(root, name, Object.assign({ animOnly: true }, opts), o => importBvh(text, name, o), 'BVH');
+}
+async function mocapIndex() {
+  if (MOCAP_INDEX) return MOCAP_INDEX;
+  try { const r = await fetch('mocap/index.json'); if (!r.ok) throw new Error(r.status); MOCAP_INDEX = await r.json(); } catch (e) { MOCAP_INDEX = null; }
+  return MOCAP_INDEX;
+}
+async function mocapAdd(c) {
+  if (!M || !M.bones) { toast('Open or rig a character first.'); return; }
+  toast('Adding “' + c.name + '”…'); await tick();
+  try { const r = await fetch('mocap/' + c.id + '.bvh'); if (!r.ok) throw new Error('HTTP ' + r.status); const n = await importBvh(await r.text(), c.name); if (n) { A.playing = true; A.t = A.frame; } }
+  catch (e) { console.error(e); toast('Couldn’t load “' + c.name + '”: ' + (e.message || e)); }
+}
+async function animLibraryPanel() {
+  const idx = await mocapIndex();
+  openPanel('Animations', (sec, L) => {
+    if (!M || !M.bones) sec('First').append(note('Rig a character (Rig tab) or open a rigged one. Animations are matched to your bones by name or, for your own rigs, by skeleton shape.'));
+    const get = sec('Your files'); get.append(chip('Import animation files…', () => { closeSheet(); FBX_ANIM_ONLY = true; $('#file').click(); }, { acc: true, enabled: () => !!(M && M.bones) }));
+    const mx = document.createElement('a'); mx.className = 'chip'; mx.href = 'https://www.mixamo.com/#/?type=Motion%2CMotionPack'; mx.target = '_blank'; mx.rel = 'noopener'; mx.textContent = 'Get more on Mixamo ↗'; get.append(mx);
+    get.append(note('Pick several FBX, GLB or BVH files at once: each becomes its own action in NLA. On Mixamo choose Format FBX Binary, Skin: Without Skin, 30 fps. Mixamo is free with an Adobe account; its files can’t be bundled into apps, so they come from your own downloads.'));
+    if (!idx) { sec('Free mocap library').append(note('The library didn’t load. Check your connection and open this panel again.')); return; }
+    const cats = sec('Free mocap library · ' + idx.clips.length + ' clips'); for (const [k, n] of MOCAP_CATS) cats.append(chip(n + ' · ' + idx.clips.filter(c => c.cat === k).length, () => { MOCAP_CAT = k; animLibraryPanel(); }, { on: () => MOCAP_CAT === k }));
+    cats.append(chip('In place', () => { MOCAP_INPLACE = !MOCAP_INPLACE; }, { on: () => MOCAP_INPLACE }));
+    const list = sec(MOCAP_CATS.find(c => c[0] === MOCAP_CAT)[1]); list.classList.add('mocaplist');
+    for (const c of idx.clips.filter(c => c.cat === MOCAP_CAT)) { const b = chip(c.name, () => mocapAdd(c), { enabled: () => !!(M && M.bones) }); const s = document.createElement('small'); s.textContent = c.sec + ' s'; b.append(s); list.append(b); }
+    if (MOCAP_CAT === 'sword') list.append(note('Real sword fighting captured with a prop sword. To hold a sword, add it as its own object, then Object ▾ → Parent… → the right hand bone.'));
+    sec('Tips').append(note('Turn on In place for walks and runs you want to loop on the spot. Tap a clip again to add another copy. Every clip is an action: blend, trim and stack them in NLA.'), note(idx.credit));
+  });
+}
+
+async function importAnimFiles(files) { // several Mixamo / BVH / GLB downloads at once: each becomes an NLA action
+  FBX_ANIM_ONLY = false; if (!M || !M.bones) { toast('Open or rig a character first, then import the animations.'); return; }
+  let added = 0, bones = 0; const bad = [];
+  for (let i = 0; i < files.length; i++) { const f = files[i], name = f.name.replace(/\.[^.]+$/, ''); toast('Importing ' + (i + 1) + ' of ' + files.length + ': ' + f.name); await tick();
+    try { let n = 0;
+      if (/\.bvh$/i.test(f.name)) n = await importBvh(await f.text(), name, { quiet: true });
+      else if (/\.fbx$/i.test(f.name)) n = await importFbx(await f.arrayBuffer(), name, { animOnly: true, quiet: true });
+      else if (/\.(glb|gltf)$/i.test(f.name)) { const ab = await f.arrayBuffer(), g = await new Promise((res, rej) => new T.GLTFLoader().parse(ab, '', res, rej)); n = g.animations && g.animations.length ? await importGltfAnimated(g, name, { animOnly: true, quiet: true }) : 0; }
+      if (n) { added++; bones = Math.max(bones, n); } else bad.push(f.name); } catch (e) { console.error(e); bad.push(f.name); } }
+  refresh(); toast(added ? `Added ${added} animation${added > 1 ? 's' : ''} to NLA (${bones} of your ${M.bones.length} bones follow).${bad.length ? ' Skipped: ' + bad.join(', ') + '.' : ''} Press Play.` : 'None of those files had an animation that fits this rig.');
+}
 // ======================================================================================= Bake normal map (Blender: Bake → Normal, Selected to Active)
 // The detailed mesh is drawn into the low mesh's UV layout on the GPU: every detailed vertex is pinned to the closest spot on the
 // low surface (its UV and its tangent frame), and each pixel stores the detailed normal relative to the low surface. Lit with that
@@ -3144,12 +3204,12 @@ function rigRoles(J) { // J: [{ p: Vector3, parent }] → { role: index }
   const sub = Array(n).fill(null), stat = i => { if (sub[i]) return sub[i]; let s = { n: 1, minY: J[i].p.y, maxY: J[i].p.y, maxAx: 0, x: 0 }; for (const c of kids[i]) { const t = stat(c); s.n += t.n; s.minY = Math.min(s.minY, t.minY); s.maxY = Math.max(s.maxY, t.maxY); } return sub[i] = s; };
   const R = {}; const roots = J.map((j, i) => i).filter(i => J[i].parent < 0); if (!roots.length) return R;
   let hips = roots.sort((a, b) => stat(b).n - stat(a).n)[0]; for (let g = 0; g < 8 && kids[hips].length === 1; g++) hips = kids[hips][0]; // through a root/armature bone
-  R.hips = hips; const hp = J[hips].p, ks = kids[hips].slice();
+  R.hips = hips; const hp = J[hips].p, ks = kids[hips].slice(), zero = i => J[i].parent >= 0 && J[i].p.distanceToSquared(J[J[i].parent].p) < 1e-10 * Math.max(1e-6, (stat(hips).maxY - stat(hips).minY) ** 2); // BVH / CMU: zero-length joints (LHipJoint, LowerBack) sit on their parent
   const up = ks.sort((a, b) => stat(b).maxY - stat(a).maxY)[0], legs = kids[hips].filter(c => c !== up && stat(c).minY < hp.y - 0.15 * (stat(up).maxY - stat(hips).minY)).sort((a, b) => stat(a).minY - stat(b).minY).slice(0, 2);
   const chain = (i, stop) => { const out = [i]; for (let g = 0; g < 12; g++) { const c = kids[i]; if (!c.length || (stop && stop(i, out))) break; i = c.slice().sort((a, b) => stat(b).n - stat(a).n)[0]; out.push(i); } return out; };
-  for (const l of legs) { const S = J[l].p.x >= hp.x ? '_l' : '_r', c = chain(l); ['thigh', 'shin', 'foot', 'toe'].forEach((r, k) => { if (c[k] !== undefined) R[r + S] = c[k]; }); }
+  for (const l of legs) { const c = chain(l).filter(i => !zero(i)), S = J[c[0] ?? l].p.x >= hp.x ? '_l' : '_r'; ['thigh', 'shin', 'foot', 'toe'].forEach((r, k) => { if (c[k] !== undefined) R[r + S] = c[k]; }); }
   if (up !== undefined) { const sp = [up]; let i = up; for (let g = 0; g < 10 && kids[i].length === 1; g++) { i = kids[i][0]; sp.push(i); } // up the spine to the branch
-    R.spine = sp[0]; const chest = kids[i].length >= 2 ? i : sp[sp.length - 1]; if (chest !== sp[0]) R.chest = chest;
+    while (sp.length > 1 && zero(sp[0])) sp.shift(); R.spine = sp[0]; const chest = kids[i].length >= 2 ? i : sp[sp.length - 1]; if (chest !== sp[0]) R.chest = chest;
     const ck = kids[chest].slice(), neck = ck.sort((a, b) => (Math.abs(J[a].p.x - J[chest].p.x) - stat(a).maxY) - (Math.abs(J[b].p.x - J[chest].p.x) - stat(b).maxY))[0];
     if (neck !== undefined && kids[chest].length >= 2) { const nc = chain(neck); R.neck = nc[0]; if (nc[1] !== undefined) R.head = nc[1]; if (nc[2] !== undefined) R.head_end = nc[2]; if (nc.length === 1) { R.head = nc[0]; delete R.neck; } }
     for (const a of kids[chest].filter(c => c !== neck)) { const S = J[a].p.x + (J[chain(a).at(-1)].p.x - J[a].p.x) >= J[chest].p.x ? '_l' : '_r', c = chain(a, i => kids[i].length >= 2); // stop at the hand (fingers fan out)
@@ -3198,14 +3258,14 @@ async function importRigged(root, name, opts, again, kind) { root.updateMatrixWo
       note('Your character keeps its own body and rig. Bones are matched by name (Mixamo, Meshy) or, for your own rigs, by skeleton shape — hips, spine, chest, neck, head, arms, hands, legs, feet — even from a T-pose to an A-pose.'))); return;
   }
   if (!hasMesh || animOnly) { // animation only: put it on the current character
-    if (!clips.length) { toast('That file has no mesh and no animation.'); return; }
-    if (!M || !M.bones) { toast('This file only has animation. Open or rig a character first, then import it again.'); return; }
+    if (!clips.length) { if (!opts.quiet) toast('That file has no mesh and no animation.'); return 0; }
+    if (!M || !M.bones) { toast('This file only has animation. Open or rig a character first, then import it again.'); return 0; }
     const bi = new Map(bones.map((b, i) => [b, i])), rf = rigRoles(bones.map((b, i) => ({ p: restWorld[i].p, parent: bi.has(b.parent) ? bi.get(b.parent) : -1 }))), ra = rigRoles(M.joints.map(j => ({ p: j.p, parent: j.parent })));
     const legLen = (R_, P) => { const t = R_.thigh_l ?? R_.thigh_r, f = R_.foot_l ?? R_.foot_r; return t !== undefined && f !== undefined ? P(t).distanceTo(P(f)) : 0; }; // leg length is a steadier yardstick than hip height
     const la = legLen(ra, i => M.joints[i].p), lf = legLen(rf, i => restWorld[i].p), ha = ra.hips !== undefined ? M.joints[ra.hips].p.y : 0, hf = rf.hips !== undefined ? restWorld[rf.hips].p.y : 0;
     const scale = la > 0 && lf > 0 ? la / lf : ha > 0 && hf > 0 ? ha / hf : 1;
     if (mode !== 'pose') setMode('pose'); const n = fbxApplyClips(root, clips, bones, restWorld, scale, name);
-    toast(n ? `Added ${clips.length} animation${clips.length > 1 ? 's' : ''} from ${name}: ${n} of your ${M.bones.length} bones follow it${M._mapByShape ? ' (' + M._mapByShape + ' matched by skeleton shape)' : ''}. Press Play.` : 'Couldn’t match this animation’s skeleton to your rig. It needs hips, a spine, two legs and two arms.'); refresh(); return;
+    if (!opts.quiet) toast(n ? `Added ${clips.length} animation${clips.length > 1 ? 's' : ''} from ${name}: ${n} of your ${M.bones.length} bones follow it${M._mapByShape ? ' (' + M._mapByShape + ' matched by skeleton shape)' : ''}. Press Play.` : 'Couldn’t match this animation’s skeleton to your rig. It needs hips, a spine, two legs and two arms.'); refresh(); return n;
   }
   const h0 = (() => { const b = new T.Box3().setFromObject(root); return b.max.y - b.min.y; })();
   importScene(root, name); // mesh, skeleton, weights, materials (same path as GLB)
@@ -3217,7 +3277,8 @@ async function importRigged(root, name, opts, again, kind) { root.updateMatrixWo
 }
 
 $('#file').addEventListener('change', async e => {
-  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  const files = [...e.target.files]; e.target.value = ''; const f = files[0]; if (!f) return;
+  if (files.length > 1 || /\.bvh$/i.test(f.name)) { await importAnimFiles(files); return; }
   if (!/\.(glb|gltf|fbx)$/i.test(f.name)) { toast('Pick a .glb, .gltf or .fbx file.'); return; }
   try {
     const buf = await f.arrayBuffer();
@@ -3388,7 +3449,7 @@ function buildStrip() {
       chip('Clear', () => { if (!M || !M.joints.length) return; const b = jointsSnapshot(); M.joints = []; selJoint = -1; if (M.bones) unbind(); pushUndo(jointEntry(b)); dirty(); }));
     newRow().append(note('Tap the body to add a joint inside it (child of the selected one). Drag joints to move them. Template fits a skeleton to this base.'));
   } else if (mode === 'pose') {
-    add(chip('Timeline', () => { A.view = 'timeline'; buildStrip(); }, { on: () => A.view === 'timeline' }), chip('Dope Sheet', () => { A.view = 'dope'; buildStrip(); }, { on: () => A.view === 'dope' }), chip('Graph', () => { A.view = 'graph'; buildStrip(); }, { on: () => A.view === 'graph' }), chip('NLA', () => { A.view = 'nla'; buildStrip(); }, { on: () => A.view === 'nla' }), chip('Import Mixamo…', () => { FBX_ANIM_ONLY = true; $('#file').click(); }),
+    add(chip('Timeline', () => { A.view = 'timeline'; buildStrip(); }, { on: () => A.view === 'timeline' }), chip('Dope Sheet', () => { A.view = 'dope'; buildStrip(); }, { on: () => A.view === 'dope' }), chip('Graph', () => { A.view = 'graph'; buildStrip(); }, { on: () => A.view === 'graph' }), chip('NLA', () => { A.view = 'nla'; buildStrip(); }, { on: () => A.view === 'nla' }), chip('Animations…', animLibraryPanel, { acc: true }),
       chip('Auto key', () => { A.auto = !A.auto; }, { on: () => A.auto }), chip('Auto IK', () => { S.ik = !S.ik; saveSettings(); buildStrip(); }, { on: () => S.ik }));
     if (S.ik) add(chip('Chain', () => { S.ikChain = S.ikChain % 4 + 1; saveSettings(); }, { label: () => 'Chain ' + S.ikChain }));
     add(chip('IK constraints', ikPanel, { on: () => !!(M && M.ik && M.ik.length) }));
@@ -4273,7 +4334,7 @@ function objectMenu() { const o = activeSlot(); openPanel('Object · ' + (o ? o.
 function viewMenu() { openPanel('View', sec => { sec('Frame').append(chip('Frame all', () => { closeSheet(); frameAll(); }), chip('Frame active', () => { closeSheet(); const b = new T.Box3().setFromBufferAttribute(M.geo.attributes.position), r = b.getSize(new T.Vector3()).length() / 2; b.getCenter(CAM.pivot); CAM.dist = Math.max(0.2, r * 2.6); applyCam(); }));
   sec('Viewpoint (numpad)').append(...Object.keys(VIEWS).map(v => chip(v, () => { CAM.yaw = VIEWS[v][0]; CAM.pitch = VIEWS[v][1]; applyCam(); }))); }); }
 function fileMenu() { openPanel('File', sec => { sec('Project').append(chip('New', () => { closeSheet(); showSplash(); }), chip('Save', () => { closeSheet(); save(false); }, { acc: true }), chip('Open…', () => { closeSheet(); openSheet(); }));
-  sec('Import / export').append(chip('Import GLB / FBX…', () => { closeSheet(); $('#file').click(); }), chip('Import animation (Mixamo FBX)…', () => { closeSheet(); if (!M || !M.bones) { toast('Open or rig a character first, then import the animation.'); return; } FBX_ANIM_ONLY = true; $('#file').click(); }), chip('Export GLB · whole scene', () => { closeSheet(); exportSceneGlb(); }, { enabled: () => !!M }), chip('Export GLB · active object', () => { closeSheet(); exportGlb(); }, { enabled: () => !!M }),
+  sec('Import / export').append(chip('Import GLB / FBX…', () => { closeSheet(); $('#file').click(); }), chip('Animations (library, Mixamo, files)…', () => { closeSheet(); animLibraryPanel(); }), chip('Export GLB · whole scene', () => { closeSheet(); exportSceneGlb(); }, { enabled: () => !!M }), chip('Export GLB · active object', () => { closeSheet(); exportGlb(); }, { enabled: () => !!M }),
     note('Whole scene: every visible object with its rig and animation, hair as strands, scattered objects as meshes, baked cloth and rigid bodies as animation. Opens in Blender, Unity, Godot and three.js.')); }); }
 function objectStripUI(add) {
   add(chip('Outliner', outlinerPanel, { acc: true, label: () => 'Outliner · ' + SCN.objs.length }), chip('Add', addObjectPanel));
@@ -5742,7 +5803,7 @@ function gpTitle() {
   if (!M) { const keep = [projectId, projectName]; await loadBase('sphere'); [projectId, projectName] = keep; }
   if (WS === '3d') setMode('sculpt'); else { setMode('gdraw'); gpFit(); } frameModel(); $('#loading').remove();
   showSplash();
-  window.PS = { get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, bakeNormalMap, hiSnapshot, nrmSet, get NRM_FLIPY() { return NRM_FLIPY; }, set NRM_FLIPY(v) { NRM_FLIPY = v; }, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
+  window.PS = { get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, bakeNormalMap, hiSnapshot, nrmSet, get NRM_FLIPY() { return NRM_FLIPY; }, set NRM_FLIPY(v) { NRM_FLIPY = v; }, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, importBvh, animLibraryPanel, importAnimFiles, mocapIndex, bvhRoot, rigRoles, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
 })();
 }
 </script>

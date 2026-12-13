@@ -1,0 +1,347 @@
+{
+"credit": "Motion capture: Carnegie Mellon University Graphics Lab Motion Capture Database (mocap.cs.cmu.edu), created with funding from NSF EIA-0196217. BVH conversion by Bruce Hahne (cgspeed). Free to use, no restrictions.",
+"clips": [
+{
+"id": "02_01",
+"name": "Walk",
+"cat": "move",
+"sec": 2.9
+},
+{
+"id": "16_35",
+"name": "Jog",
+"cat": "move",
+"sec": 1.4
+},
+{
+"id": "09_02",
+"name": "Run",
+"cat": "move",
+"sec": 1.1
+},
+{
+"id": "127_04",
+"name": "Walk into run",
+"cat": "move",
+"sec": 3.7
+},
+{
+"id": "141_31",
+"name": "Walk backwards",
+"cat": "move",
+"sec": 11.2
+},
+{
+"id": "141_32",
+"name": "Side step",
+"cat": "move",
+"sec": 12.0
+},
+{
+"id": "120_09",
+"name": "Sneak",
+"cat": "move",
+"sec": 10.7
+},
+{
+"id": "138_01",
+"name": "March",
+"cat": "move",
+"sec": 6.7
+},
+{
+"id": "16_01",
+"name": "Jump in place",
+"cat": "move",
+"sec": 2.7
+},
+{
+"id": "13_11",
+"name": "Long jump",
+"cat": "move",
+"sec": 3.5
+},
+{
+"id": "143_08",
+"name": "Jump with a twist",
+"cat": "move",
+"sec": 6.5
+},
+{
+"id": "13_35",
+"name": "Climb steps",
+"cat": "move",
+"sec": 10.0
+},
+{
+"id": "127_23",
+"name": "Dive roll",
+"cat": "move",
+"sec": 2.9
+},
+{
+"id": "127_29",
+"name": "Run and duck",
+"cat": "move",
+"sec": 1.8
+},
+{
+"id": "133_01",
+"name": "Walk, then crawl",
+"cat": "move",
+"sec": 11.5
+},
+{
+"id": "02_07",
+"name": "Sword fight 1",
+"cat": "sword",
+"sec": 12.0
+},
+{
+"id": "02_08",
+"name": "Sword fight 2",
+"cat": "sword",
+"sec": 12.0
+},
+{
+"id": "02_09",
+"name": "Sword fight 3",
+"cat": "sword",
+"sec": 8.6
+},
+{
+"id": "13_17",
+"name": "Boxing",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "14_01",
+"name": "Boxing 2",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "144_20",
+"name": "Punch combo",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "143_23",
+"name": "Punches",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "143_24",
+"name": "Kicks",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "144_05",
+"name": "Front kicks",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "135_04",
+"name": "Karate front kick",
+"cat": "fight",
+"sec": 11.0
+},
+{
+"id": "135_07",
+"name": "Roundhouse kick",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "135_11",
+"name": "Side kick",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "135_09",
+"name": "Lunge punch",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "135_05",
+"name": "Low block",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "144_07",
+"name": "Blocks",
+"cat": "fight",
+"sec": 12.0
+},
+{
+"id": "90_05",
+"name": "Jump kick",
+"cat": "fight",
+"sec": 4.3
+},
+{
+"id": "76_01",
+"name": "Back up, then punch",
+"cat": "fight",
+"sec": 7.8
+},
+{
+"id": "141_16",
+"name": "Wave hello",
+"cat": "fun",
+"sec": 5.0
+},
+{
+"id": "141_20",
+"name": "Waiting",
+"cat": "fun",
+"sec": 12.0
+},
+{
+"id": "141_21",
+"name": "Shrug",
+"cat": "fun",
+"sec": 4.5
+},
+{
+"id": "141_13",
+"name": "Stretch and yawn",
+"cat": "fun",
+"sec": 6.1
+},
+{
+"id": "141_22",
+"name": "High five",
+"cat": "fun",
+"sec": 3.3
+},
+{
+"id": "141_26",
+"name": "Curtsey",
+"cat": "fun",
+"sec": 6.6
+},
+{
+"id": "141_27",
+"name": "Mope",
+"cat": "fun",
+"sec": 9.3
+},
+{
+"id": "141_18",
+"name": "Peek-a-boo",
+"cat": "fun",
+"sec": 6.5
+},
+{
+"id": "13_14",
+"name": "Laugh",
+"cat": "fun",
+"sec": 8.0
+},
+{
+"id": "141_17",
+"name": "Sit on a stool",
+"cat": "fun",
+"sec": 9.4
+},
+{
+"id": "143_18",
+"name": "Sit down, get up",
+"cat": "fun",
+"sec": 12.0
+},
+{
+"id": "13_09",
+"name": "Drink",
+"cat": "fun",
+"sec": 9.2
+},
+{
+"id": "13_23",
+"name": "Sweep the floor",
+"cat": "fun",
+"sec": 12.0
+},
+{
+"id": "141_10",
+"name": "Toss and catch",
+"cat": "fun",
+"sec": 8.5
+},
+{
+"id": "13_29",
+"name": "Jumping jacks",
+"cat": "fun",
+"sec": 10.0
+},
+{
+"id": "143_31",
+"name": "Hopscotch",
+"cat": "fun",
+"sec": 7.1
+},
+{
+"id": "144_30",
+"name": "Yoga sun salutation",
+"cat": "fun",
+"sec": 24.0
+},
+{
+"id": "143_34",
+"name": "Chicken dance",
+"cat": "fun",
+"sec": 12.0
+},
+{
+"id": "143_35",
+"name": "Macarena",
+"cat": "fun",
+"sec": 12.0
+},
+{
+"id": "60_01",
+"name": "Salsa",
+"cat": "fun",
+"sec": 12.0
+},
+{
+"id": "49_06",
+"name": "Cartwheel",
+"cat": "fun",
+"sec": 4.0
+},
+{
+"id": "88_01",
+"name": "Backflip",
+"cat": "fun",
+"sec": 1.7
+},
+{
+"id": "91_09",
+"name": "Drunk walk",
+"cat": "fun",
+"sec": 12.0
+},
+{
+"id": "104_41",
+"name": "Zombie walk",
+"cat": "fun",
+"sec": 12.0
+},
+{
+"id": "91_05",
+"name": "Mummy walk",
+"cat": "fun",
+"sec": 12.0
+}
+]
+}
