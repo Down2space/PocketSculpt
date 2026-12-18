@@ -2848,7 +2848,7 @@ function showShapeSheet() {
 }
 async function finishCreate() {
   if (building) { toast('Still building…'); return; }
-  closeShape(); const type = creating ? creating.type : 'sculpt', base = creating ? BASES[creating.base] : null; creating = null; markDirty();
+  closeShape(); const type = creating ? creating.type : 'sculpt', base = creating ? BASES[creating.base] : null; creating = null; markDirty(); refLoad(null); FACE.base = null; FACE.fix = {};
   if (type === 'sculpt' && base && base.human) subdivide(); // more detail to sculpt into
   if (type === 'character' || type === 'animation') {
     if (M.genJoints || (base && base.style)) humanoidTemplate();
@@ -2878,7 +2878,7 @@ function capture() {
   if (M.genJoints) data.genJoints = M.genJoints.map(j => ({ name: j.name, parent: j.parent, p: j.p.toArray(), deform: j.deform }));
   data.joints = M.joints.map(j => ({ name: j.name, parent: j.parent, p: j.p.toArray(), deform: j.deform }));
   if (M.bones) { writeSkinAttributes(); data.skinIndex = g.attributes.skinIndex.array.slice(); data.skinWeight = g.attributes.skinWeight.array.slice(); }
-  data.view = { pivot: CAM.pivot.toArray(), dist: CAM.dist, yaw: CAM.yaw, pitch: CAM.pitch };
+  data.view = { pivot: CAM.pivot.toArray(), dist: CAM.dist, yaw: CAM.yaw, pitch: CAM.pitch }; if (!SCN.capturing) { const rf = refSave(); if (rf) data.refs = rf; }
   return data;
 }
 async function save(quiet) {
@@ -2920,6 +2920,7 @@ async function openProject(id) {
     if (d.render) { renderLoad(d.render); if (mode === 'render') { renderExit(); renderEnter(); buildStrip(); } }
     placeFloor();
     if (d.view) { CAM.pivot.fromArray(d.view.pivot); CAM.dist = d.view.dist; CAM.yaw = d.view.yaw; CAM.pitch = d.view.pitch; applyCam(); }
+    refLoad(d.refs); FACE.base = null; FACE.fix = {};
     try { localStorage.setItem('ps.last', id); } catch (e) {}
     dirtySinceSave = false; return true;
   } catch (e) { console.error(e); toast('Couldn’t open that project.'); return false; }
@@ -2951,6 +2952,300 @@ function deleteButton(r, after) { const del = document.createElement('span'); de
   return del; }
 
 // ======================================================================================= GLB import / export
+// ======================================================================================= Face editor
+// Character-creator sliders (eyes, lids, brows, nose, cheeks, mouth, jaw, chin, ears) on any human face.
+// It finds the face on the mesh: eyeballs are the small closed pieces in the eye sockets, the nose, lips and chin come
+// from the face's profile. Each slider moves a soft region of the face, measured along the surface, and both sides
+// mirror unless you edit one side. Eyeballs move, scale and turn as solid pieces, so you never sculpt over them.
+const FACE = { on: false, cat: 'eyes', side: 'both', vals: {}, base: null, fields: new Map(), lm: null, fix: {}, check: 0, showPts: false, pts: null };
+const FACE_CATS = [['eyes', 'Eyes'], ['brows', 'Brows'], ['nose', 'Nose'], ['cheeks', 'Cheeks'], ['mouth', 'Mouth'], ['jaw', 'Jaw & chin'], ['ears', 'Ears'], ['head', 'Face shape']];
+const fss = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+
+function faceComponents() { // pieces of the mesh that aren't joined to each other (the body, each eyeball, teeth…)
+  const t = M.topo, n = t.nw, comp = new Int32Array(n).fill(-1), sizes = []; let c = 0;
+  for (let s = 0; s < n; s++) { if (comp[s] >= 0) continue; const st = [s]; comp[s] = c; let k = 0;
+    while (st.length) { const v = st.pop(); k++; for (let a = t.adjStart[v]; a < t.adjStart[v + 1]; a++) { const j = t.adj[a]; if (comp[j] < 0) { comp[j] = c; st.push(j); } } }
+    sizes.push(k); c++; }
+  return { comp, sizes };
+}
+function faceFind() {
+  const t = M.topo, P = t.wPos, n = t.nw, sx = M.symX || 0, { comp, sizes } = faceComponents(), main = sizes.indexOf(Math.max(...sizes));
+  let b = [1e9, 1e9, 1e9, -1e9, -1e9, -1e9]; for (let v = 0; v < n; v++) if (comp[v] === main) for (let a = 0; a < 3; a++) { b[a] = Math.min(b[a], P[v * 3 + a]); b[a + 3] = Math.max(b[a + 3], P[v * 3 + a]); }
+  const H = b[4] - b[1], W = b[3] - b[0], headOnly = H < W * 2.2 && H < 1;
+  // the head: from the rig if there is one
+  const jn = re => M.joints && M.joints.find(j => re.test(j.name)), hj = jn(/^head$/i), nj = jn(/^neck(_01)?$/i) || jn(/neck/i);
+  const top = b[4], neckY = headOnly ? b[1] : nj ? nj.p.y : hj ? hj.p.y - H * 0.04 : top - H * 0.15, hh = top - neckY;
+  // which way the face points: the bumpy side of the head profile (nose, lips, chin)
+  const nb = 60, y0 = neckY + hh * 0.15, bin0 = (top - y0) / nb, hi = new Array(nb).fill(-Infinity), lo = new Array(nb).fill(Infinity);
+  for (let v = 0; v < n; v++) { if (comp[v] !== main) continue; const y = P[v * 3 + 1]; if (y < y0 || y >= top || Math.abs(P[v * 3] - sx) > hh * 0.025) continue; const k = Math.floor((y - y0) / bin0), z = P[v * 3 + 2]; hi[k] = Math.max(hi[k], z); lo[k] = Math.min(lo[k], z); }
+  const tv = a => { let s = 0; for (let k = 1; k < nb - 1; k++) if (isFinite(a[k - 1]) && isFinite(a[k]) && isFinite(a[k + 1])) s += Math.abs(a[k + 1] - 2 * a[k] + a[k - 1]); return s; };
+  let F = tv(hi) >= tv(lo) ? 1 : -1;
+  // eyeballs: small separate pieces inside the upper half of the face, one each side of the mirror line
+  const eyes = []; for (let c = 0; c < sizes.length; c++) { if (c === main || sizes[c] < 12 || sizes[c] > n * 0.05) continue; let cx = 0, cy = 0, cz = 0, mn = [1e9, 1e9, 1e9], mx = [-1e9, -1e9, -1e9], k = 0;
+    for (let v = 0; v < n; v++) if (comp[v] === c) { cx += P[v * 3]; cy += P[v * 3 + 1]; cz += P[v * 3 + 2]; k++; for (let a = 0; a < 3; a++) { mn[a] = Math.min(mn[a], P[v * 3 + a]); mx[a] = Math.max(mx[a], P[v * 3 + a]); } }
+    const size = Math.max(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]), c3 = [cx / k, cy / k, cz / k];
+    if (size > hh * 0.2 || size < hh * 0.03 || c3[1] < neckY + hh * 0.35 || Math.abs(c3[0] - sx) < size * 0.5 || Math.abs(c3[0] - sx) > hh * 0.4) continue; eyes.push({ c, center: c3, r: size / 2 }); }
+  eyes.sort((a, b) => Math.abs(a.r - b.r)); let eyeL = null, eyeR = null;
+  for (const a of eyes) for (const e of eyes) if (a !== e && a.center[0] > sx && e.center[0] < sx && Math.abs(a.center[1] - e.center[1]) < a.r && !eyeL) { eyeL = a; eyeR = e; }
+  if (eyeL) { let zc = 0, k = 0; for (let v = 0; v < n; v++) if (comp[v] === main && P[v * 3 + 1] > neckY + hh * 0.3) { zc += P[v * 3 + 2]; k++; } F = (eyeL.center[2] + eyeR.center[2]) / 2 > zc / Math.max(1, k) ? 1 : -1; } // eyes are in front
+  const ball = new Uint8Array(n); if (eyeL) for (let v = 0; v < n; v++) if (comp[v] === eyeL.c) ball[v] = 1; else if (comp[v] === eyeR.c) ball[v] = 2;
+  for (let v = 0; v < n; v++) if (comp[v] !== main && !ball[v]) ball[v] = 3; // other loose pieces (teeth, lashes…) stay put
+  // the profile down the middle of the face
+  const prof = new Map(), bin = hh / 120;
+  for (let v = 0; v < n; v++) { if (comp[v] !== main) continue; const x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2] * F; if (y < neckY - hh * 0.1 || Math.abs(x - sx) > hh * 0.012) continue; const k = Math.round(y / bin); if (!prof.has(k) || prof.get(k) < z) prof.set(k, z); }
+  const ks = [...prof.keys()].sort((a, c) => a - c), Y = k => k * bin, pf = k => prof.get(k), band = (a, c) => ks.filter(k => Y(k) >= a && Y(k) <= c);
+  const amax = a => a.reduce((m, k) => pf(k) > pf(m) ? k : m, a[0]), amin = a => a.reduce((m, k) => pf(k) < pf(m) ? k : m, a[0]);
+  if (!ks.length) return null;
+  const kn = amax(band(neckY + hh * 0.15, top - hh * 0.35)), noseY = Y(kn), noseZ = pf(kn), browY = Y(amax(band(noseY + hh * 0.12, noseY + hh * 0.42))), nasionY = Y(amin(band(noseY + hh * 0.04, browY)));
+  const down = band(neckY - hh * 0.05, noseY - hh * 0.02).reverse(), sm = down.map((k, i) => { let s = 0, c = 0; for (let j = Math.max(0, i - 1); j <= Math.min(down.length - 1, i + 1); j++) { s += pf(down[j]); c++; } return s / c; });
+  const ext = []; let dir = -1, ref = 0; const prom = hh * 0.003;
+  for (let i = 1; i < sm.length; i++) { if (dir < 0) { if (sm[i] < sm[ref]) ref = i; else if (sm[i] > sm[ref] + prom) { ext.push({ t: 'min', i: ref }); dir = 1; ref = i; } } else { if (sm[i] > sm[ref]) ref = i; else if (sm[i] < sm[ref] - prom) { ext.push({ t: 'max', i: ref }); dir = -1; ref = i; } } }
+  const at = e => Y(down[e.i]); let mouthY, chinY, upperY, lowerY;
+  if (ext.length >= 5 && ext[0].t === 'min') { upperY = at(ext[1]); mouthY = at(ext[2]); lowerY = at(ext[3]); chinY = ext[5] ? at(ext[5]) : at(ext[3]) - hh * 0.12; }
+  else { mouthY = Y(amin(band(noseY - hh * 0.34, noseY - hh * 0.07))); upperY = mouthY + hh * 0.035; lowerY = mouthY - hh * 0.04; chinY = Y(amax(band(mouthY - hh * 0.36, mouthY - hh * 0.07))); }
+  const kc = Math.round(chinY / bin); let chinBottomY = chinY; for (const k of band(neckY - hh * 0.1, chinY).reverse()) { if (pf(k) < (prof.get(kc) ?? pf(k)) - hh * 0.1) break; chinBottomY = Y(k); }
+  // surface points: shoot rays at the skin (never the eyeballs)
+  if (M.gridDirty) { M.grid.build(t.wPos, t.tris); M.gridDirty = false; }
+  const cast = (o, d) => { const h = M.grid.raycast(o, d); if (!h) return null; const p = o.map((x, i) => x + d[i] * h.t); const w0 = t.tris[h.tri * 3]; if (ball[w0]) { const o2 = p.map((x, i) => x + d[i] * hh * 0.002); const h2 = M.grid.raycast(o2, d); return h2 ? o2.map((x, i) => x + d[i] * h2.t) : p; } return p; };
+  const zOut = F > 0 ? b[5] + H : b[2] - H, front = (x, y) => cast([x, y, zOut], [0, 0, -F]);
+  const widthAt = (y, zMin) => { let l = 1e9, r = -1e9; for (let v = 0; v < n; v++) { if (comp[v] !== main || Math.abs(P[v * 3 + 1] - y) > bin * 1.5 || P[v * 3 + 2] * F < zMin) continue; l = Math.min(l, P[v * 3]); r = Math.max(r, P[v * 3]); } return r > l ? r - l : hh * 0.6; };
+  const depth = noseZ - Math.min(...prof.values()), eyeY = eyeL ? (eyeL.center[1] + eyeR.center[1]) / 2 : nasionY - hh * 0.02, wEye = widthAt(eyeY, noseZ - depth * 0.55), wMouth = widthAt(mouthY, noseZ - depth * 0.6);
+  let backZ = Infinity; for (let v = 0; v < n; v++) if (comp[v] === main && Math.abs(P[v * 3 + 1] - eyeY) < bin * 2) backZ = Math.min(backZ, P[v * 3 + 2] * F); const fz = pf(Math.round(eyeY / bin)) ?? noseZ, dz = fz - backZ;
+  const side = (sgn, y, zf) => cast([sx + sgn * (W + 1), y, (backZ + dz * zf) * F], [-sgn, 0, 0]);
+  const L = {}, put = (k, p) => { if (p) L[k] = p; }, pair = (k, dx, y) => { put(k + '_l', front(sx + dx, y)); put(k + '_r', front(sx - dx, y)); };
+  put('nose_tip', front(sx, noseY)); put('nose_bridge', front(sx, nasionY)); put('glabella', front(sx, browY)); put('forehead', front(sx, browY + hh * 0.2));
+  put('upper_lip', front(sx, upperY)); put('lower_lip', front(sx, lowerY)); put('mouth', front(sx, mouthY)); put('chin', front(sx, chinY)); put('chin_bottom', front(sx, chinBottomY + hh * 0.01));
+  if (eyeL) { L.eye_l = eyeL.center; L.eye_r = eyeR.center; } else pair('eye', wEye * 0.215, eyeY);
+  pair('brow', Math.abs((L.eye_l || [sx + wEye * 0.215])[0] - sx) * 1.02, browY + hh * 0.01); pair('cheekbone', wEye * 0.36, (eyeY + noseY) / 2 - hh * 0.02); pair('cheek', wMouth * 0.36, (noseY + mouthY) / 2);
+  pair('nostril', wEye * 0.1, noseY - hh * 0.03); pair('mouth_corner', wMouth * 0.2, mouthY);
+  const jawY = chinBottomY + (mouthY - chinBottomY) * 0.3; put('jaw_l', side(1, jawY, 0.56)); put('jaw_r', side(-1, jawY, 0.56)); put('ear_l', side(1, eyeY - hh * 0.07, 0.42)); put('ear_r', side(-1, eyeY - hh * 0.07, 0.42));
+  for (const k in FACE.fix) L[k] = FACE.fix[k].slice();
+  return { L, hh, F, sx, ball, eyeR: eyeL ? (eyeL.r + eyeR.r) / 2 : hh * 0.055, hasBalls: !!eyeL, comp, main };
+}
+// soft region around a point, along the skin; eyeballs get `ballW` (or nothing)
+function faceRegion(c, r, o = {}) {
+  const t = M.topo, P = FACE.base, n = t.nw, lm = FACE.lm, out = new Map(); if (!c) return out;
+  const inner = o.inner || 0, fall = D => { const q = Math.min(1, Math.max(0, (r - D) / Math.max(1e-9, r - inner))); return q * q * (3 - 2 * q); };
+  if (o.euclid) { // straight-line distance: the whole eye area (lids, socket, rim) moves as one piece, nothing tears
+    const r2 = r * r; for (let v = 0; v < n; v++) { if (lm.ball[v]) continue; const d2 = (P[v * 3] - c[0]) ** 2 + (P[v * 3 + 1] - c[1]) ** 2 + (P[v * 3 + 2] - c[2]) ** 2; if (d2 >= r2) continue; let w = fall(Math.sqrt(d2)); if (o.mask) w *= o.mask(P[v * 3], P[v * 3 + 1], P[v * 3 + 2], v); if (w > 1e-4) out.set(v, w); }
+    if (o.ball) for (let v = 0; v < n; v++) if (lm.ball[v] === o.ball) out.set(v, o.ballW ?? 1);
+    return out; }
+  let s0 = -1, bd = Infinity; for (let v = 0; v < n; v++) { if (lm.ball[v]) continue; const d = (P[v * 3] - c[0]) ** 2 + (P[v * 3 + 1] - c[1]) ** 2 + (P[v * 3 + 2] - c[2]) ** 2; if (d < bd) { bd = d; s0 = v; } }
+  const dist = new Map([[s0, Math.sqrt(bd)]]), heap = [[Math.sqrt(bd), s0]];
+  while (heap.length) { let bi = 0; for (let i = 1; i < heap.length; i++) if (heap[i][0] < heap[bi][0]) bi = i; const [d, v] = heap[bi]; heap[bi] = heap[heap.length - 1]; heap.pop(); if (d > dist.get(v) || d > r) continue;
+    for (let a = t.adjStart[v]; a < t.adjStart[v + 1]; a++) { const j = t.adj[a]; if (lm.ball[j]) continue; const nd = d + Math.hypot(P[j * 3] - P[v * 3], P[j * 3 + 1] - P[v * 3 + 1], P[j * 3 + 2] - P[v * 3 + 2]); if (nd < r && nd < (dist.get(j) ?? Infinity)) { dist.set(j, nd); heap.push([nd, j]); } } }
+  for (const [v, d] of dist) { const e = Math.hypot(P[v * 3] - c[0], P[v * 3 + 1] - c[1], P[v * 3 + 2] - c[2]); let w = fall(Math.max(d, e));
+    if (o.mask) w *= o.mask(P[v * 3], P[v * 3 + 1], P[v * 3 + 2], v); if (w > 1e-4) out.set(v, w); }
+  if (o.ball) for (let v = 0; v < n; v++) if (lm.ball[v] === o.ball) out.set(v, o.ballW ?? 1);
+  return out;
+}
+// one slider = one or two displacement fields (left / right). d(p, w, s) returns the move for a point; s = +1 on the left, -1 on the right
+function faceDefs() {
+  const lm = FACE.lm, L = lm.L, hh = lm.hh, F = lm.F, sx = lm.sx, R = lm.eyeR, up = [0, 1, 0], fw = [0, 0, F];
+  const mv = (v, k) => (p, w, s) => [v[0] * k * w * (v === 'out' ? s : 1), v[1] * k * w, v[2] * k * w];
+  const out = k => (p, w, s) => [s * k * w, 0, 0], move = (v, k) => (p, w) => [v[0] * k * w, v[1] * k * w, v[2] * k * w];
+  const scl = (c, k, ax = [1, 1, 1]) => (p, w, s, C) => { C = C || c; return [(p[0] - C[0]) * k * ax[0] * w, (p[1] - C[1]) * k * ax[1] * w, (p[2] - C[2]) * k * ax[2] * w]; };
+  const rot = (axis, deg, same) => (p, w, s, C) => { const a = axis.slice(); if (s < 0 && !same) { a[1] = -a[1]; a[2] = -a[2]; } const q = new T.Quaternion().setFromAxisAngle(new T.Vector3(...a).normalize(), deg * Math.PI / 180 * w), v = new T.Vector3(p[0] - C[0], p[1] - C[1], p[2] - C[2]), r = v.clone().applyQuaternion(q); return [r.x - v.x, r.y - v.y, r.z - v.z]; };
+  const nrm = k => (p, w, s, C, vi) => { const N = M.topo.wNrm; return [N[vi * 3] * k * w, N[vi * 3 + 1] * k * w, N[vi * 3 + 2] * k * w]; };
+  const midX = k => (p, w) => [(p[0] - sx) * k * w, 0, 0];
+  const above = (c, soft) => (x, y) => fss(c[1] - soft, c[1] + soft, y), below = (c, soft) => (x, y) => 1 - fss(c[1] - soft, c[1] + soft, y);
+  const E = s => L['eye_' + s];
+  const noNeck = L.chin_bottom ? { mask: c => (x, y) => fss(L.chin_bottom[1] - hh * 0.1, L.chin_bottom[1] + hh * 0.01, y) } : {}; // the neck stays put
+  const eyeY = L.eye_l ? L.eye_l[1] : null, overEye = c => eyeY == null ? null : (x, y) => fss(eyeY + (c[1] - eyeY) * 0.2, eyeY + (c[1] - eyeY) * 1.1, y); // keeps the lids still when brows move
+  // [id, category, label, paired, center(s), radius, displacement, options]
+  return [
+    ['eye_spacing', 'eyes', 'Eye spacing', 1, 'eye', R * 2.4, out(hh * 0.036), { ball: true, euclid: true, inner: 1.3 }],
+    ['eye_height', 'eyes', 'Eye height', 1, 'eye', R * 2.4, move(up, hh * 0.040), { ball: true, euclid: true, inner: 1.3 }],
+    ['eye_depth', 'eyes', 'Eye depth', 1, 'eye', R * 2.2, move(fw, -hh * 0.032), { ball: true, euclid: true, inner: 1.3 }],
+    ['eye_size', 'eyes', 'Eye size', 1, 'eye', R * 2.2, scl(null, 0.22), { ball: true, euclid: true, inner: 1.3 }],
+    ['eye_tilt', 'eyes', 'Eye tilt', 1, 'eye', R * 2.2, rot([0, 0, F], 12), { ball: true, euclid: true, inner: 1.3 }],
+    ['eye_width', 'eyes', 'Eye opening width', 1, 'eye', R * 2.0, (p, w, s, C) => [(p[0] - C[0]) * 0.28 * w, 0, 0], { euclid: true, inner: 0.5 }],
+    ['lid_upper', 'eyes', 'Upper lid (open)', 1, 'eye', R * 1.7, move(up, hh * 0.019), { mask: c => above(c, R * 0.25) }],
+    ['lid_lower', 'eyes', 'Lower lid (open)', 1, 'eye', R * 1.7, move(up, -hh * 0.016), { mask: c => below(c, R * 0.25) }],
+    ['eye_turn', 'eyes', 'Eyeballs look left / right', 1, 'eye', R, rot([0, 1, 0], 25, true), { onlyBall: true }],
+    ['brow_height', 'brows', 'Brow height', 1, 'brow', hh * 0.2, move(up, hh * 0.03), { mask: overEye }],
+    ['brow_depth', 'brows', 'Brow depth', 1, 'brow', hh * 0.2, move(fw, hh * 0.026), { mask: overEye }],
+    ['brow_angle', 'brows', 'Brow angle', 1, 'brow', hh * 0.17, rot([0, 0, F], 12), { mask: overEye }],
+    ['brow_inner', 'brows', 'Inner brow height', 1, s => { const b = L['brow_' + s]; return b && [sx + (b[0] - sx) * 0.4, b[1], b[2]]; }, hh * 0.12, move(up, hh * 0.026), { mask: overEye }],
+    ['brow_ridge', 'brows', 'Brow ridge', 0, 'glabella', hh * 0.18, nrm(hh * 0.026), {}],
+    ['nose_length', 'nose', 'Nose length (tip down)', 0, 'nose_tip', hh * 0.11, move(up, -hh * 0.040), {}],
+    ['nose_proj', 'nose', 'Nose projection', 0, 'nose_tip', hh * 0.12, move(fw, hh * 0.040), {}],
+    ['nose_height', 'nose', 'Nose height', 0, n => L.nose_tip && L.nose_bridge && L.nose_tip.map((v, i) => (v + L.nose_bridge[i]) / 2), hh * 0.2, move(up, hh * 0.032), {}],
+    ['nose_width', 'nose', 'Nose width', 0, n => L.nose_tip && [sx, L.nose_tip[1] - hh * 0.02, L.nose_tip[2] - hh * 0.04 * F], hh * 0.13, midX(0.35), {}],
+    ['tip_size', 'nose', 'Tip size', 0, 'nose_tip', hh * 0.065, scl(null, 0.3), {}],
+    ['tip_angle', 'nose', 'Tip up / down', 0, 'nose_tip', hh * 0.08, move(up, hh * 0.024), {}],
+    ['bridge_height', 'nose', 'Bridge height', 0, n => L.nose_bridge && L.nose_tip && L.nose_bridge.map((v, i) => v * 0.6 + L.nose_tip[i] * 0.4), hh * 0.12, move(fw, hh * 0.024), {}],
+    ['bridge_width', 'nose', 'Bridge width', 0, 'nose_bridge', hh * 0.1, midX(0.35), {}],
+    ['nostril_flare', 'nose', 'Nostril flare', 1, 'nostril', hh * 0.05, out(hh * 0.016), {}],
+    ['nostril_height', 'nose', 'Nostril height', 1, 'nostril', hh * 0.05, move(up, hh * 0.013), {}],
+    ['cheekbone_height', 'cheeks', 'Cheekbone height', 1, 'cheekbone', hh * 0.14, move(up, hh * 0.032), {}],
+    ['cheekbone_width', 'cheeks', 'Cheekbone width', 1, 'cheekbone', hh * 0.15, out(hh * 0.032), {}],
+    ['cheekbone_prom', 'cheeks', 'Cheekbone prominence', 1, 'cheekbone', hh * 0.13, nrm(hh * 0.029), {}],
+    ['cheek_full', 'cheeks', 'Cheek fullness', 1, 'cheek', hh * 0.14, nrm(hh * 0.032), {}],
+    ['mouth_width', 'mouth', 'Mouth width', 1, 'mouth_corner', hh * 0.09, out(hh * 0.02), {}],
+    ['mouth_height', 'mouth', 'Mouth height', 0, 'mouth', hh * 0.15, move(up, hh * 0.032), {}],
+    ['mouth_depth', 'mouth', 'Mouth forward / back', 0, 'mouth', hh * 0.15, move(fw, hh * 0.024), {}],
+    ['upper_lip', 'mouth', 'Upper lip fullness', 0, 'upper_lip', hh * 0.06, nrm(hh * 0.016), { mask: c => above({ 1: L.mouth ? L.mouth[1] : c[1] }, hh * 0.006) }],
+    ['lower_lip', 'mouth', 'Lower lip fullness', 0, 'lower_lip', hh * 0.065, nrm(hh * 0.018), { mask: c => below({ 1: L.mouth ? L.mouth[1] : c[1] }, hh * 0.006) }],
+    ['mouth_corners', 'mouth', 'Corners up / down (smile)', 1, 'mouth_corner', hh * 0.06, move(up, hh * 0.016), {}],
+    ['jaw_width', 'jaw', 'Jaw width', 1, 'jaw', hh * 0.22, out(hh * 0.048), noNeck],
+    ['jaw_height', 'jaw', 'Jaw angle height', 1, 'jaw', hh * 0.18, move(up, hh * 0.032), noNeck],
+    ['jaw_back', 'jaw', 'Jaw angle forward / back', 1, 'jaw', hh * 0.18, move(fw, hh * 0.032), noNeck],
+    ['chin_length', 'jaw', 'Chin length', 0, 'chin', hh * 0.15, move(up, -hh * 0.040), {}],
+    ['chin_proj', 'jaw', 'Chin projection', 0, 'chin', hh * 0.14, move(fw, hh * 0.035), {}],
+    ['chin_width', 'jaw', 'Chin width', 0, 'chin', hh * 0.14, midX(0.35), {}],
+    ['ear_size', 'ears', 'Ear size', 1, 'ear', hh * 0.12, scl(null, 0.3), {}],
+    ['ear_angle', 'ears', 'Ears stick out', 1, 'ear', hh * 0.12, rot([0, 1, 0], 15), { pivotBack: true }],
+    ['ear_height', 'ears', 'Ear height', 1, 'ear', hh * 0.12, move(up, hh * 0.032), {}],
+    ['ear_pos', 'ears', 'Ear forward / back', 1, 'ear', hh * 0.12, move(fw, hh * 0.032), {}],
+    ['face_width', 'head', 'Face width', 0, 'nose_bridge', hh * 0.62, midX(0.12), { skinOnlyBalls: true }],
+    ['lower_face', 'head', 'Lower face length', 0, 'chin', hh * 0.35, move(up, -hh * 0.048), {}],
+    ['forehead_height', 'head', 'Forehead height', 0, 'forehead', hh * 0.75, (p, w) => [0, Math.min(1, Math.max(0, (p[1] - (L.glabella ? L.glabella[1] : p[1])) / (hh * 0.12))) * hh * 0.035 * w, 0], { euclid: true, innerAbs: hh * 0.45 }],
+    ['forehead_slope', 'head', 'Forehead slope', 0, 'forehead', hh * 0.3, move(fw, hh * 0.03), { mask: c => (x, y) => L.glabella ? fss(L.glabella[1], L.glabella[1] + hh * 0.06, y) : 1 }],
+  ];
+}
+function faceField(def, s) { // s: 1 = left (+x), -1 = right, 0 = middle
+  const [id, , , paired, ctr, r, fn, o] = def, L = FACE.lm.L, key = id + (paired ? (s > 0 ? '_l' : '_r') : '');
+  if (FACE.fields.has(key)) return FACE.fields.get(key);
+  const c = typeof ctr === 'function' ? ctr(s > 0 ? 'l' : 'r') : paired ? L[ctr + (s > 0 ? '_l' : '_r')] : L[ctr];
+  let f = null;
+  if (c) { const ballId = s > 0 ? 1 : 2, P = FACE.base, mask = o.mask ? o.mask(c) : null;
+    const reg = o.onlyBall ? new Map() : faceRegion(c, r, { mask, euclid: o.euclid, inner: o.innerAbs || (o.inner ? o.inner * FACE.lm.eyeR : 0), ball: o.ball && FACE.lm.hasBalls ? ballId : 0 });
+    if (o.onlyBall && FACE.lm.hasBalls) for (let v = 0; v < M.topo.nw; v++) if (FACE.lm.ball[v] === ballId) reg.set(v, 1);
+    const C = o.pivotBack ? [c[0] - (c[0] - FACE.lm.sx) * 0.15, c[1], c[2] - FACE.lm.F * r * 0.3] : c;
+    const idx = new Uint32Array(reg.size), d = new Float32Array(reg.size * 3); let k = 0;
+    for (const [v, w] of reg) { const q = fn([P[v * 3], P[v * 3 + 1], P[v * 3 + 2]], w, s || 1, C, v); idx[k] = v; d[k * 3] = q[0]; d[k * 3 + 1] = q[1]; d[k * 3 + 2] = q[2]; k++; }
+    f = { idx, d }; }
+  FACE.fields.set(key, f); return f;
+}
+const faceSum = () => { const P = M.topo.wPos; let s = 0; for (let i = 0; i < P.length; i += 61) s += P[i] * ((i % 7) + 1); return s; };
+function faceStart(force) {
+  if (!M || !M.topo) return false;
+  if (!force && FACE.base && FACE.topo === M.topo && Math.abs(faceSum() - FACE.check) < 1e-9) return true; // still ours
+  // new session: whatever the mesh looks like now is the starting point
+  FACE.topo = M.topo; FACE.base = M.topo.wPos.slice(); FACE.vals = {}; FACE.fields.clear();
+  if (force !== 'keepMarks') FACE.lm = null;
+  FACE.lm = faceFind(); FACE.check = faceSum(); facePoints(); return !!FACE.lm;
+}
+function faceApply() {
+  if (!FACE.base || !FACE.lm) return; const P = M.topo.wPos; P.set(FACE.base); const defs = faceDefs();
+  for (const def of defs) { const v = FACE.vals[def[0]]; if (!v) continue;
+    const sides = def[3] ? [[1, v.l], [-1, v.r]] : [[0, v.m]];
+    for (const [s, x] of sides) { if (!x) continue; const f = faceField(def, s); if (!f) continue; for (let k = 0; k < f.idx.length; k++) { const w = f.idx[k] * 3; P[w] += f.d[k * 3] * x; P[w + 1] += f.d[k * 3 + 1] * x; P[w + 2] += f.d[k * 3 + 2] * x; } } }
+  writeAll(); M.gridDirty = true; FACE.check = faceSum(); facePoints();
+}
+function faceVal(def) { const v = FACE.vals[def[0]] || {}; return def[3] ? (FACE.side === 'right' ? v.r : v.l) || 0 : v.m || 0; }
+function faceSet(def, x) { const v = FACE.vals[def[0]] || (FACE.vals[def[0]] = {}); if (!def[3]) v.m = x; else if (FACE.side === 'both') v.l = v.r = x; else if (FACE.side === 'left') v.l = x; else v.r = x; faceApply(); }
+function facePoints() { // landmarks as dots, to check what it found
+  if (FACE.pts) { scene.remove(FACE.pts); FACE.pts.geometry.dispose(); FACE.pts = null; }
+  if (!FACE.showPts || !FACE.lm) { dirty(); return; } const L = FACE.lm.L, arr = [];
+  for (const k in L) { const p = L[k]; let q = p; if (FACE.base && FACE.lm) { /* show where the point is now */ } arr.push(...q); }
+  const g = new T.BufferGeometry(); g.setAttribute('position', new T.Float32BufferAttribute(arr, 3));
+  FACE.pts = new T.Points(g, new T.PointsMaterial({ color: 0xffd21a, size: 9, sizeAttenuation: false, depthTest: false, transparent: true })); FACE.pts.renderOrder = 998; scene.add(FACE.pts); dirty();
+}
+function faceFrame() { // look at the face from the front
+  const L = FACE.lm.L, a = L.forehead || L.nose_bridge, b = L.chin_bottom || L.chin; if (!a || !b) return;
+  CAM.pivot.set(FACE.lm.sx, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2 - FACE.lm.F * FACE.lm.hh * 0.3); CAM.dist = FACE.lm.hh * 3.2 / Math.tan(cam.fov * Math.PI / 360) / 2.2; CAM.yaw = FACE.lm.F > 0 ? 0 : 180; CAM.pitch = 0; applyCam();
+}
+function faceFixPoint(name) { // tap the model to put a landmark where it belongs
+  closeSheet(); const ov = document.createElement('div'); ov.style.cssText = 'position:fixed;inset:0;z-index:50;cursor:crosshair'; const tip = document.createElement('div');
+  tip.className = 'toast'; tip.style.cssText = 'position:fixed;left:50%;top:70px;transform:translateX(-50%);z-index:51;background:#000c;color:#fff;padding:8px 14px;border-radius:10px;font-size:15px'; tip.textContent = 'Tap where ' + name.replace(/_/g, ' ') + ' is · tap the top bar to cancel';
+  document.body.append(ov, tip);
+  ov.addEventListener('pointerup', e => { ov.remove(); tip.remove(); if (e.clientY < 60) { facePanel(); return; } const h = sculptHit(rayAt(e.clientX, e.clientY));
+    if (h) { const p = h.point ? h.point.toArray() : h.p; FACE.fix[name] = p; if (name.endsWith('_l') || name.endsWith('_r')) { const o = name.slice(0, -2) + (name.endsWith('_l') ? '_r' : '_l'); if (!FACE.fix[o]) FACE.fix[o] = [2 * FACE.lm.sx - p[0], p[1], p[2]]; }
+      const vals = FACE.vals; M.topo.wPos.set(FACE.base); writeAll(); faceStart('keepMarks'); FACE.vals = vals; faceApply(); toast('Moved ' + name.replace(/_/g, ' ') + '.'); } else toast('That missed the model.');
+    facePanel(); });
+}
+function facePanel() {
+  if (!M || !M.topo) { toast('Open a model first.'); return; }
+  if (S.dyntopo) { toast('Turn Dyntopo off to use the face editor.'); return; }
+  const fresh = !FACE.base || FACE.topo !== M.topo; if (!faceStart()) { toast('Couldn’t find a face on this model.'); return; }
+  if (fresh) faceFrame();
+  const defs = faceDefs();
+  openPanel('Face editor', (sec, L) => {
+    const top = sec(''); for (const [k, n] of FACE_CATS) top.append(chip(n, () => { FACE.cat = k; facePanel(); }, { on: () => FACE.cat === k }));
+    const sd = sec('Sides'); for (const [k, n] of [['both', 'Both (mirrored)'], ['left', 'Left only'], ['right', 'Right only']]) sd.append(chip(n, () => { FACE.side = k; facePanel(); }, { on: () => FACE.side === k }));
+    const g = sec(FACE_CATS.find(c => c[0] === FACE.cat)[1]); let before = null;
+    for (const def of defs.filter(d => d[1] === FACE.cat)) {
+      const s = slider(def[2] + (def[3] && FACE.side !== 'both' ? (FACE.side === 'left' ? ' · L' : ' · R') : ''), -1, 1, () => faceVal(def), x => { if (!before) { faceStart(); before = M.topo.wPos.slice(); } faceSet(def, Math.abs(x) < 0.03 ? 0 : x); }, x => (x > 0 ? '+' : '') + Math.round(x * 100),
+        () => { if (before) { pushUndo(sculptSnapshotEntry(before)); before = null; } });
+      g.append(s); }
+    if (FACE.cat === 'eyes' && !FACE.lm.hasBalls) g.append(note('No separate eyeballs were found, so the eye sliders move the eyelids and sockets only.'));
+    const t = sec('Tools'); t.append(chip('Front view', faceFrame), chip('Show points', () => { FACE.showPts = !FACE.showPts; facePoints(); }, { on: () => FACE.showPts }),
+      chip('Reset sliders', () => { const b = M.topo.wPos.slice(); FACE.vals = {}; faceApply(); pushUndo(sculptSnapshotEntry(b)); facePanel(); }),
+      chip('Keep shape, zero sliders', () => { faceStart(true); facePanel(); toast('The face as it is now is the new starting point.'); }));
+    const fx = sec('Fix a point it got wrong'); for (const k of ['eye_l', 'brow_l', 'nose_tip', 'nose_bridge', 'nostril_l', 'cheekbone_l', 'mouth', 'mouth_corner_l', 'upper_lip', 'lower_lip', 'chin', 'jaw_l', 'ear_l', 'forehead']) fx.append(chip(k.replace(/_l$/, '').replace(/_/g, ' '), () => faceFixPoint(k)));
+    L.append(note('Sliders move soft areas of the face along the skin, and you can keep sculpting with the brushes in between: the face editor picks up the new shape. The left side means the model’s +X side.'));
+  });
+}
+// ======================================================================================= Reference photos
+// A front photo and a side photo, like Blender's reference images: each shows when you look straight from its side,
+// faded over (or behind) the model so you can trace it. Saved with the project.
+const REFS = { front: null, side: null }, REF_FLAT = { on: false };
+const REF_DEF = () => ({ url: null, w: 1, h: 1, opacity: 0.5, size: 1, x: 0, y: 0, turn: 0, mirror: false, inFront: true, fit: 'head', mesh: null });
+let REF_HEAD = null;
+function refHeadBox() { // crown to chin of a human face, if the model has one
+  if (!M || !M.topo) return null; if (REF_HEAD && REF_HEAD.topo === M.topo) return REF_HEAD.box;
+  let box = null; try { const lm = faceFind(), L = lm && lm.L; if (L && L.chin_bottom && L.nose_tip) { const P = M.topo.wPos; let top = -1e9; for (let v = 0; v < M.topo.nw; v++) if (lm.comp[v] === lm.main && P[v * 3 + 1] > top) top = P[v * 3 + 1];
+      const hw = L.ear_l && L.ear_r ? Math.abs(L.ear_l[0] - L.ear_r[0]) / 2 : lm.hh * 0.45, zf = L.nose_tip[2], zb = zf - lm.F * lm.hh * 0.95;
+      box = new T.Box3(new T.Vector3(lm.sx - hw, L.chin_bottom[1], Math.min(zf, zb)), new T.Vector3(lm.sx + hw, top, Math.max(zf, zb))); } } catch (e) { box = null; }
+  REF_HEAD = { topo: M.topo, box }; return box;
+}
+function refBox(slot) { const r = REFS[slot]; if (!r || r.fit !== 'body') { const h = refHeadBox(); if (h) { const c = h.getCenter(new T.Vector3()), s = h.getSize(new T.Vector3()); return h.clone().expandByVector(new T.Vector3(0, s.y * 0.15, 0)); } } return refModelBox(); } // head photos are framed a little looser than crown-to-chin
+function refModelBox() { const b = new T.Box3(); if (M && M.mesh) b.setFromObject(M.skinned || M.mesh); if (b.isEmpty()) b.set(new T.Vector3(-0.5, 0, -0.5), new T.Vector3(0.5, 1.8, 0.5)); return b; }
+function refBuild(slot) {
+  const r = REFS[slot]; if (!r) return; if (r.mesh) { scene.remove(r.mesh); r.mesh.geometry.dispose(); r.mesh.material.dispose(); r.mesh = null; }
+  if (!r.url) { dirty(); return; }
+  const img = new Image(); img.onload = () => {
+    if (REFS[slot] !== r) return; r.w = img.width; r.h = img.height;
+    const tex = new T.Texture(img); tex.encoding = T.sRGBEncoding; tex.needsUpdate = true;
+    const mat = new T.MeshBasicMaterial({ map: tex, transparent: true, opacity: r.opacity, side: T.DoubleSide, depthWrite: false, depthTest: !r.inFront, toneMapped: false });
+    const m = new T.Mesh(new T.PlaneGeometry(1, 1), mat); m.renderOrder = r.inFront ? 997 : -1; m.name = 'ref-' + slot; m.userData.noPick = true;
+    m.onBeforeRender = (rd, sc, camera) => { const d = camera.getWorldDirection(new T.Vector3()), along = slot === 'front' ? Math.abs(d.z) : Math.abs(d.x); mat.opacity = along > 0.96 ? r.opacity : 0; };
+    r.mesh = m; scene.add(m); refPlace(slot); };
+  img.src = r.url;
+}
+function refPlace(slot) {
+  const r = REFS[slot]; if (!r || !r.mesh) return; const b = refBox(slot), c = b.getCenter(new T.Vector3()), s = b.getSize(new T.Vector3()), H = Math.max(s.y, 0.05) * r.size, W = H * r.w / r.h;
+  const m = r.mesh; m.scale.set(W * (r.mirror ? -1 : 1), H, 1); m.rotation.set(0, 0, 0);
+  if (slot === 'front') { m.position.set(c.x + r.x * s.y, c.y + r.y * s.y, r.inFront ? b.max.z + s.z * 0.05 : b.min.z - s.z * 0.3); m.rotation.z = r.turn * Math.PI / 180; }
+  else { m.rotation.y = Math.PI / 2; m.position.set(r.inFront ? b.max.x + s.x * 0.05 : b.min.x - s.x * 0.3, c.y + r.y * s.y, c.z + r.x * s.y); m.rotateZ(r.turn * Math.PI / 180); }
+  m.material.depthTest = !r.inFront; m.renderOrder = r.inFront ? 997 : -1; m.material.needsUpdate = true; dirty();
+}
+function refPick(slot) {
+  const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*';
+  inp.onchange = async () => { const f = inp.files[0]; if (!f) return; try {
+      const img = await createImageBitmap(f), k = Math.min(1, 2048 / Math.max(img.width, img.height)), cv = document.createElement('canvas'); cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k); cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+      const r = REFS[slot] || (REFS[slot] = REF_DEF()); r.url = cv.toDataURL('image/jpeg', 0.9); r.w = cv.width; r.h = cv.height; refBuild(slot); refView(slot); markDirty(); refPanel();
+    } catch (e) { console.error(e); toast('Couldn’t read that picture.'); } };
+  inp.click();
+}
+function refView(slot) { // look straight at the photo, without perspective so it lines up
+  const b = refBox(slot), c = b.getCenter(new T.Vector3()), s = b.getSize(new T.Vector3()), r = REFS[slot]; if (!REF_FLAT.on) refFlat(true);
+  const H = Math.max(s.y, 0.05) * (r ? r.size : 1); if (r) { c.x += slot === 'front' ? r.x * s.y : 0; c.z += slot === 'side' ? r.x * s.y : 0; c.y += r.y * s.y; }
+  CAM.yaw = slot === 'front' ? 0 : 90; CAM.pitch = 0; CAM.pivot.copy(c); CAM.dist = H * 0.62 / Math.tan(cam.fov * Math.PI / 360); cam.far = Math.max(200, CAM.dist * 4); cam.updateProjectionMatrix(); applyCam();
+}
+function refFlat(on) { // a very long lens: close to an orthographic view, for tracing
+  const f0 = cam.fov, f1 = on ? 6 : 40; if (Math.abs(f0 - f1) < 0.01) { REF_FLAT.on = on; return; }
+  CAM.dist *= Math.tan(f0 * Math.PI / 360) / Math.tan(f1 * Math.PI / 360); cam.fov = f1; cam.far = Math.max(200, CAM.dist * 4); cam.updateProjectionMatrix(); REF_FLAT.on = on; applyCam();
+}
+function refSave() { const o = {}; for (const k of ['front', 'side']) { const r = REFS[k]; if (r && r.url) { const { mesh, ...rest } = r; o[k] = rest; } } return Object.keys(o).length ? o : null; }
+function refLoad(d) { for (const k of ['front', 'side']) { const r = REFS[k]; if (r && r.mesh) { scene.remove(r.mesh); r.mesh = null; } REFS[k] = d && d[k] ? Object.assign(REF_DEF(), d[k], { mesh: null }) : null; refBuild(k); } }
+function refPanel() {
+  openPanel('Reference photos', sec => {
+    const v = sec('Look'); v.append(chip('Front view', () => refView('front')), chip('Side view', () => refView('side')), chip('Flat view (no perspective)', () => refFlat(!REF_FLAT.on), { on: () => REF_FLAT.on }));
+    for (const [slot, name] of [['front', 'Front photo'], ['side', 'Side photo']]) {
+      const r = REFS[slot], g = sec(name);
+      g.append(chip(r && r.url ? 'Replace…' : 'Add ' + name.toLowerCase() + '…', () => refPick(slot), { acc: !(r && r.url) }));
+      if (!r || !r.url) continue; const upd = () => { refPlace(slot); markDirty(); };
+      g.append(chip('Show', () => refView(slot)), chip(r.inFront ? 'Over the model' : 'Behind the model', () => { r.inFront = !r.inFront; upd(); refPanel(); }), chip(r.fit === 'body' ? 'Fit: whole model' : 'Fit: head', () => { r.fit = r.fit === 'body' ? 'head' : 'body'; refPlace(slot); refView(slot); markDirty(); refPanel(); }), chip('Mirror', () => { r.mirror = !r.mirror; upd(); }, { on: () => r.mirror }),
+        chip('Remove', () => { if (r.mesh) scene.remove(r.mesh); REFS[slot] = null; markDirty(); dirty(); refPanel(); }));
+      g.append(slider('Fade', 0, 1, () => r.opacity, x => { r.opacity = x; dirty(); }, x => Math.round(x * 100) + '%', markDirty), slider('Size', 0.1, 3, () => r.size, x => { r.size = x; upd(); }, x => '×' + x.toFixed(2)),
+        slider('Left / right', -1, 1, () => r.x, x => { r.x = x; upd(); }, x => (x * 100).toFixed(0)), slider('Up / down', -1, 1, () => r.y, x => { r.y = x; upd(); }, x => (x * 100).toFixed(0)), slider('Turn', -30, 30, () => r.turn, x => { r.turn = x; upd(); }, x => x.toFixed(1) + '°'));
+    }
+    sec('Tips').append(note('Line the photo up with the eyes and chin using Size and the two moves, then fade it so you can see both. Each photo only shows when you look straight from its side: Front view or Side view. Sculpt over it with a small brush, and use the Face editor for the big proportions.'));
+  });
+}
 // ======================================================================================= Project files (.psproj)
 // A whole PocketSculpt project in one file: mesh, rig, weights, animations, shape keys, textures-as-data, scene.
 // Made so a project can move between devices, and between Claude's sculpting tool and the phone.
@@ -3619,13 +3914,13 @@ function buildStrip() {
   const strip = $('#strip'); strip.innerHTML = ''; $('#rowArea').innerHTML = ''; refreshers = []; tl = null; tl2 = null;
   if (WS === '2d') { gpBuildStrip(); return; }
   const add = (...c) => strip.append(...c);
-  const sizeSl = () => slider('Size', 10, 220, () => S.sizePx, v => S.sizePx = v, v => Math.round(v) + ' px');
+  const sizeSl = () => slider('Size', 2, 220, () => S.sizePx, v => S.sizePx = v, v => Math.round(v) + ' px'); // down to 2 px for eyelids, lips and creases
   if (mode === 'sculpt') {
     add(chip('Brush', brushPanel, { acc: true, label: () => BRUSH_INFO[S.brush].name + ' ▾' }));
     for (const k of ['draw', 'clay', 'claystrips', 'smooth', 'grab', 'crease', 'inflate', 'snake', 'mask']) if (k !== S.brush) add(chip(BRUSH_INFO[k].name, () => { S.brush = k; saveSettings(); buildStrip(); }));
     add(chip('Invert', () => { S.invert = !S.invert; saveSettings(); }, { on: () => S.invert, enabled: () => !BRUSH_INFO[S.brush].noInvert }), chip('Settings', brushSettingsPanel),
       chip('Mirror X', () => { S.mirror = !S.mirror; saveSettings(); }, { on: () => S.mirror }), chip('Symmetry', symmetryPanel, { on: () => S.symY || S.symZ || S.radial > 1 }),
-      chip('Dyntopo', dyntopoPanel, { on: () => S.dyntopo, label: () => S.dyntopo ? 'Dyntopo on' : 'Dyntopo · Remesh' }), chip('Decimate', decimatePanel, { label: () => M && M.topo ? 'Decimate · ' + (M.topo.nt >= 1e6 ? (M.topo.nt / 1e6).toFixed(1) + 'M' : Math.round(M.topo.nt / 1000) + 'k') + ' tris' : 'Decimate' }),
+      chip('Dyntopo', dyntopoPanel, { on: () => S.dyntopo, label: () => S.dyntopo ? 'Dyntopo on' : 'Dyntopo · Remesh' }), chip('Face editor', facePanel, { acc: true }), chip('Photos', refPanel, { label: () => REFS.front || REFS.side ? 'Photos ✓' : 'Photos' }), chip('Decimate', decimatePanel, { label: () => M && M.topo ? 'Decimate · ' + (M.topo.nt >= 1e6 ? (M.topo.nt / 1e6).toFixed(1) + 'M' : Math.round(M.topo.nt / 1000) + 'k') + ' tris' : 'Decimate' }),
       chip('Shape keys', shapesPanel, { on: () => M && M.shapeEditing >= 0, label: () => M && M.shapeEditing >= 0 ? 'Editing ' + M.shapes[M.shapeEditing].name : 'Shape keys' }),
       chip('Subdivide', subdivide, { enabled: () => !S.dyntopo }), chip('Fix mesh', fixMesh, { enabled: () => !S.dyntopo }), chip('Clear mask', () => maskAll(() => 0), { enabled: () => M && !!M.mask }), chip('Invert mask', () => maskAll(x => 1 - x), { enabled: () => !!M }));
     newRow().append(sizeSl(), slider('Strength', 0, 1, () => S.strength, v => S.strength = v, v => Math.round(v * 100) + '%'));
@@ -4529,7 +4824,7 @@ function objectMenu() { const o = activeSlot(); openPanel('Object · ' + (o ? o.
   sec('Edit').append(chip('Duplicate', () => { closeSheet(); duplicateObject(); }), chip('Delete', () => { closeSheet(); deleteObject(); }, { enabled: () => SCN.objs.length > 1 }), chip('Parent…', parentPanel));
   sec('Animation').append(chip('Key object', () => { keyObject(); toast('Object keyed on frame ' + A.frame + '.'); }), note('Key the object on one frame, move it on another frame and key again: it moves between them. Turn on Auto key in the timeline to key every move.'));
   sec('Transform axis').append(...[[null, 'Free'], ['x', 'X'], ['y', 'Y'], ['z', 'Z']].map(([a, l]) => chip(l, () => { S.objAxis = a; saveSettings(); }, { on: () => S.objAxis === a }))); }); }
-function viewMenu() { openPanel('View', sec => { sec('Frame').append(chip('Frame all', () => { closeSheet(); frameAll(); }), chip('Frame active', () => { closeSheet(); const b = new T.Box3().setFromBufferAttribute(M.geo.attributes.position), r = b.getSize(new T.Vector3()).length() / 2; b.getCenter(CAM.pivot); CAM.dist = Math.max(0.2, r * 2.6); applyCam(); }));
+function viewMenu() { openPanel('View', sec => { sec('Reference photos').append(chip('Front / side photos…', refPanel), chip('Flat view (no perspective)', () => refFlat(!REF_FLAT.on), { on: () => REF_FLAT.on })); sec('Frame').append(chip('Frame all', () => { closeSheet(); frameAll(); }), chip('Frame active', () => { closeSheet(); const b = new T.Box3().setFromBufferAttribute(M.geo.attributes.position), r = b.getSize(new T.Vector3()).length() / 2; b.getCenter(CAM.pivot); CAM.dist = Math.max(0.2, r * 2.6); applyCam(); }));
   sec('Viewpoint (numpad)').append(...Object.keys(VIEWS).map(v => chip(v, () => { CAM.yaw = VIEWS[v][0]; CAM.pitch = VIEWS[v][1]; applyCam(); }))); }); }
 function fileMenu() { openPanel('File', sec => { sec('Project').append(chip('New', () => { closeSheet(); showSplash(); }), chip('Save', () => { closeSheet(); save(false); }, { acc: true }), chip('Open…', () => { closeSheet(); openSheet(); }), chip('Save project file…', () => { closeSheet(); saveProjectFile(); }), chip('Open project file…', () => { closeSheet(); $('#file').click(); }));
   sec('Import / export').append(chip('Import GLB / FBX…', () => { closeSheet(); $('#file').click(); }), chip('Animations (library, Mixamo, files)…', () => { closeSheet(); animLibraryPanel(); }), chip('Export GLB · whole scene', () => { closeSheet(); exportSceneGlb(); }, { enabled: () => !!M }), chip('Export GLB · active object', () => { closeSheet(); exportGlb(); }, { enabled: () => !!M }),
@@ -4549,7 +4844,7 @@ function captureScene() {
   SCN.capturing = true;
   try { for (const o of SCN.objs) { const d = withObj(o, () => capture()); delete d.view; delete d.render; d.objName = o.name; d.hidden = o.hidden; d.origin = o.origin; d.parent = o.parent ? { idx: SCN.objs.findIndex(p => p.id === o.parent.id), bone: o.parent.bone, inv: o.parent.inv || null } : null; out.objects.push(d); } }
   finally { SCN.capturing = false; }
-  out.view = { pivot: CAM.pivot.toArray(), dist: CAM.dist, yaw: CAM.yaw, pitch: CAM.pitch }; out.render = renderSave(); return out;
+  out.view = { pivot: CAM.pivot.toArray(), dist: CAM.dist, yaw: CAM.yaw, pitch: CAM.pitch }; out.render = renderSave(); { const rf = refSave(); if (rf) out.refs = rf; } return out;
 }
 function objRestoreMeta(d) {
   d.objects.forEach((od, i) => { const o = SCN.objs[i]; if (!o) return; o.name = od.objName || o.name; o.hidden = !!od.hidden; if (od.origin) o.origin = od.origin; });
@@ -6001,7 +6296,7 @@ function gpTitle() {
   if (!M) { const keep = [projectId, projectName]; await loadBase('sphere'); [projectId, projectName] = keep; }
   if (WS === '3d') setMode('sculpt'); else { setMode('gdraw'); gpFit(); } frameModel(); $('#loading').remove();
   showSplash();
-  window.PS = { agent: { get cam() { return cam; }, sculptHit, pushUndo, sculptSnapshotEntry, doUndo, doRedo, get undoN() { return undoStack.length; }, writeAll, capture, projectFileBytes, openProjectFile, symCentreX, makeMat, applyCam, get mode() { return mode; } }, get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, bakeNormalMap, hiSnapshot, nrmSet, get NRM_FLIPY() { return NRM_FLIPY; }, set NRM_FLIPY(v) { NRM_FLIPY = v; }, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, importBvh, animLibraryPanel, importAnimFiles, mocapIndex, bvhRoot, rigRoles, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
+  window.PS = { agent: { get cam() { return cam; }, sculptHit, pushUndo, sculptSnapshotEntry, doUndo, doRedo, get undoN() { return undoStack.length; }, writeAll, capture, projectFileBytes, openProjectFile, symCentreX, makeMat, applyCam, get mode() { return mode; } }, get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, bakeNormalMap, hiSnapshot, nrmSet, get NRM_FLIPY() { return NRM_FLIPY; }, set NRM_FLIPY(v) { NRM_FLIPY = v; }, facePanel, FACE, faceDefs, faceSet, faceStart, faceApply, refPanel, REFS, refPick, refView, refFlat, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, importBvh, animLibraryPanel, importAnimFiles, mocapIndex, bvhRoot, rigRoles, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
 })();
 }
 </script>
