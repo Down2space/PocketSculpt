@@ -56,6 +56,10 @@ html,body{height:100%;margin:0;overflow:hidden;background:var(--bg);color:var(--
 .sheet.panel{bottom:calc(12px + env(safe-area-inset-bottom,0px));top:auto;max-height:72vh;z-index:8}
 .sheet h4{margin:12px 0 6px;font-size:13px;color:var(--dim);font-weight:500}
 .pgrid{display:flex;flex-wrap:wrap;gap:8px}
+.sheet.dock{top:auto;height:min(46%,420px);bottom:calc(8px + env(safe-area-inset-bottom,0px));padding:8px 10px 10px;background:rgba(22,23,26,.94)}
+.sheet.dock header{margin-bottom:0}.sheet.dock h2{font-size:16px}.sheet.dock h4{margin:8px 0 4px}.sheet.dock h4:empty{display:none}
+.sheet.dock .pgrid.row1{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin-top:6px;padding-bottom:2px}.sheet.dock .pgrid.row1::-webkit-scrollbar{display:none}
+.sheet.dock .chip{height:38px;padding:0 12px;font-size:14px}.sheet.dock .sl{height:38px}
 .pgrid .sl{flex:1 1 100%}
 .pgrid .note{flex:1 1 100%}
 .sheet header{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px}
@@ -3143,28 +3147,37 @@ function facePoints() { // landmarks as dots, to check what it found
   const g = new T.BufferGeometry(); g.setAttribute('position', new T.Float32BufferAttribute(arr, 3));
   FACE.pts = new T.Points(g, new T.PointsMaterial({ color: 0xffd21a, size: 9, sizeAttenuation: false, depthTest: false, transparent: true })); FACE.pts.renderOrder = 998; scene.add(FACE.pts); dirty();
 }
-function faceFrame() { // look at the face from the front
-  const L = FACE.lm.L, a = L.forehead || L.nose_bridge, b = L.chin_bottom || L.chin; if (!a || !b) return;
-  CAM.pivot.set(FACE.lm.sx, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2 - FACE.lm.F * FACE.lm.hh * 0.3); CAM.dist = FACE.lm.hh * 3.2 / Math.tan(cam.fov * Math.PI / 360) / 2.2; CAM.yaw = FACE.lm.F > 0 ? 0 : 180; CAM.pitch = 0; applyCam();
+// the docked panel covers the bottom of the screen: fit something of height H centred at y into the space above it
+function dockFit(x, y, z, H) {
+  const vh = Math.max(1, view.clientHeight), vr = view.getBoundingClientRect(), dockTop = Math.min(innerHeight * 0.54, innerHeight - 420) - vr.top, top = 64;
+  const free = Math.max(120, Math.min(vh, dockTop) - top), yc = top + free / 2, Hv = H / (0.86 * free / vh);
+  CAM.dist = Hv / 2 / Math.tan(cam.fov * Math.PI / 360); cam.far = Math.max(cam.far, CAM.dist * 4); cam.updateProjectionMatrix();
+  CAM.pivot.set(x, y - (vh / 2 - yc) * Hv / vh, z);
+}
+function faceFrame() { // look at the face from the front, in the space above the panel
+  const lm = FACE.lm, L = lm.L, b = L.chin_bottom || L.chin; if (!b) return;
+  if (lm.top == null) { const P = FACE.base || M.topo.wPos; let t = b[1]; for (let v = 0; v < M.topo.nw; v++) if (lm.comp[v] === lm.main && P[v * 3 + 1] > t && Math.abs(P[v * 3] - lm.sx) < lm.hh) t = P[v * 3 + 1]; lm.top = t; }
+  const z = (L.nose_tip ? L.nose_tip[2] : b[2]) - lm.F * lm.hh * 0.4;
+  CAM.yaw = lm.F > 0 ? 0 : 180; CAM.pitch = 0; dockFit(lm.sx, (lm.top + b[1]) / 2, z, (lm.top - b[1]) * 1.08); applyCam();
 }
 function faceFixPoint(name) { // tap the model to put a landmark where it belongs
   closeSheet(); const ov = document.createElement('div'); ov.style.cssText = 'position:fixed;inset:0;z-index:50;cursor:crosshair'; const tip = document.createElement('div');
   tip.className = 'toast'; tip.style.cssText = 'position:fixed;left:50%;top:70px;transform:translateX(-50%);z-index:51;background:#000c;color:#fff;padding:8px 14px;border-radius:10px;font-size:15px'; tip.textContent = 'Tap where ' + name.replace(/_/g, ' ') + ' is · tap the top bar to cancel';
   document.body.append(ov, tip);
-  ov.addEventListener('pointerup', e => { ov.remove(); tip.remove(); if (e.clientY < 60) { facePanel(); return; } const h = sculptHit(rayAt(e.clientX, e.clientY));
+  ov.addEventListener('pointerup', e => { ov.remove(); tip.remove(); if (e.clientY < 60) { facePanel(true); return; } const h = sculptHit(rayAt(e.clientX, e.clientY));
     if (h) { const p = h.point ? h.point.toArray() : h.p; FACE.fix[name] = p; if (name.endsWith('_l') || name.endsWith('_r')) { const o = name.slice(0, -2) + (name.endsWith('_l') ? '_r' : '_l'); if (!FACE.fix[o]) FACE.fix[o] = [2 * FACE.lm.sx - p[0], p[1], p[2]]; }
       const vals = FACE.vals; M.topo.wPos.set(FACE.base); writeAll(); faceStart('keepMarks'); FACE.vals = vals; faceApply(); toast('Moved ' + name.replace(/_/g, ' ') + '.'); } else toast('That missed the model.');
-    facePanel(); });
+    facePanel(true); });
 }
-function facePanel() {
+function facePanel(again) {
   if (!M || !M.topo) { toast('Open a model first.'); return; }
   if (S.dyntopo) { toast('Turn Dyntopo off to use the face editor.'); return; }
   const fresh = !FACE.base || FACE.topo !== M.topo; if (!faceStart()) { toast('Couldn’t find a face on this model.'); return; }
-  if (fresh) faceFrame();
+  if (fresh || !again) faceFrame();
   const defs = faceDefs();
   openPanel('Face editor', (sec, L) => {
-    const top = sec(''); for (const [k, n] of FACE_CATS) top.append(chip(n, () => { FACE.cat = k; facePanel(); }, { on: () => FACE.cat === k }));
-    const sd = sec('Sides'); for (const [k, n] of [['both', 'Both (mirrored)'], ['left', 'Left only'], ['right', 'Right only']]) sd.append(chip(n, () => { FACE.side = k; facePanel(); }, { on: () => FACE.side === k }));
+    const top = sec(''); top.classList.add('row1'); for (const [k, n] of FACE_CATS) top.append(chip(n, () => { FACE.cat = k; facePanel(true); }, { on: () => FACE.cat === k }));
+    const sd = sec(''); sd.classList.add('row1'); for (const [k, n] of [['both', 'Both sides'], ['left', 'Left only'], ['right', 'Right only']]) sd.append(chip(n, () => { FACE.side = k; facePanel(true); }, { on: () => FACE.side === k }));
     const g = sec(FACE_CATS.find(c => c[0] === FACE.cat)[1]); let before = null;
     for (const def of defs.filter(d => d[1] === FACE.cat)) {
       const s = slider(def[2] + (def[3] && FACE.side !== 'both' ? (FACE.side === 'left' ? ' · L' : ' · R') : ''), -1, 1, () => faceVal(def), x => { if (!before) { faceStart(); before = M.topo.wPos.slice(); } faceSet(def, Math.abs(x) < 0.03 ? 0 : x); }, x => (x > 0 ? '+' : '') + Math.round(x * 100),
@@ -3172,11 +3185,11 @@ function facePanel() {
       g.append(s); }
     if (FACE.cat === 'eyes' && !FACE.lm.hasBalls) g.append(note('No separate eyeballs were found, so the eye sliders move the eyelids and sockets only.'));
     const t = sec('Tools'); t.append(chip('Front view', faceFrame), chip('Show points', () => { FACE.showPts = !FACE.showPts; facePoints(); }, { on: () => FACE.showPts }),
-      chip('Reset sliders', () => { const b = M.topo.wPos.slice(); FACE.vals = {}; faceApply(); pushUndo(sculptSnapshotEntry(b)); facePanel(); }),
-      chip('Keep shape, zero sliders', () => { faceStart(true); facePanel(); toast('The face as it is now is the new starting point.'); }));
+      chip('Reset sliders', () => { const b = M.topo.wPos.slice(); FACE.vals = {}; faceApply(); pushUndo(sculptSnapshotEntry(b)); facePanel(true); }),
+      chip('Keep shape, zero sliders', () => { faceStart(true); facePanel(true); toast('The face as it is now is the new starting point.'); }));
     const fx = sec('Fix a point it got wrong'); for (const k of ['eye_l', 'brow_l', 'nose_tip', 'nose_bridge', 'nostril_l', 'cheekbone_l', 'mouth', 'mouth_corner_l', 'upper_lip', 'lower_lip', 'chin', 'jaw_l', 'ear_l', 'forehead']) fx.append(chip(k.replace(/_l$/, '').replace(/_/g, ' '), () => faceFixPoint(k)));
     L.append(note('Sliders move soft areas of the face along the skin, and you can keep sculpting with the brushes in between: the face editor picks up the new shape. The left side means the model’s +X side.'));
-  });
+  }, { dock: true });
 }
 // ======================================================================================= Reference photos
 // A front photo and a side photo, like Blender's reference images: each shows when you look straight from its side,
@@ -3223,7 +3236,7 @@ function refPick(slot) {
 function refView(slot) { // look straight at the photo, without perspective so it lines up
   const b = refBox(slot), c = b.getCenter(new T.Vector3()), s = b.getSize(new T.Vector3()), r = REFS[slot]; if (!REF_FLAT.on) refFlat(true);
   const H = Math.max(s.y, 0.05) * (r ? r.size : 1); if (r) { c.x += slot === 'front' ? r.x * s.y : 0; c.z += slot === 'side' ? r.x * s.y : 0; c.y += r.y * s.y; }
-  CAM.yaw = slot === 'front' ? 0 : 90; CAM.pitch = 0; CAM.pivot.copy(c); CAM.dist = H * 0.62 / Math.tan(cam.fov * Math.PI / 360); cam.far = Math.max(200, CAM.dist * 4); cam.updateProjectionMatrix(); applyCam();
+  CAM.yaw = slot === 'front' ? 0 : 90; CAM.pitch = 0; dockFit(c.x, c.y, c.z, H); applyCam();
 }
 function refFlat(on) { // a very long lens: close to an orthographic view, for tracing
   const f0 = cam.fov, f1 = on ? 6 : 40; if (Math.abs(f0 - f1) < 0.01) { REF_FLAT.on = on; return; }
@@ -3233,7 +3246,7 @@ function refSave() { const o = {}; for (const k of ['front', 'side']) { const r 
 function refLoad(d) { for (const k of ['front', 'side']) { const r = REFS[k]; if (r && r.mesh) { scene.remove(r.mesh); r.mesh = null; } REFS[k] = d && d[k] ? Object.assign(REF_DEF(), d[k], { mesh: null }) : null; refBuild(k); } }
 function refPanel() {
   openPanel('Reference photos', sec => {
-    const v = sec('Look'); v.append(chip('Front view', () => refView('front')), chip('Side view', () => refView('side')), chip('Flat view (no perspective)', () => refFlat(!REF_FLAT.on), { on: () => REF_FLAT.on }));
+    const v = sec(''); v.classList.add('row1'); v.append(chip('Front view', () => refView('front')), chip('Side view', () => refView('side')), chip('Flat view', () => refFlat(!REF_FLAT.on), { on: () => REF_FLAT.on }));
     for (const [slot, name] of [['front', 'Front photo'], ['side', 'Side photo']]) {
       const r = REFS[slot], g = sec(name);
       g.append(chip(r && r.url ? 'Replace…' : 'Add ' + name.toLowerCase() + '…', () => refPick(slot), { acc: !(r && r.url) }));
@@ -3244,7 +3257,7 @@ function refPanel() {
         slider('Left / right', -1, 1, () => r.x, x => { r.x = x; upd(); }, x => (x * 100).toFixed(0)), slider('Up / down', -1, 1, () => r.y, x => { r.y = x; upd(); }, x => (x * 100).toFixed(0)), slider('Turn', -30, 30, () => r.turn, x => { r.turn = x; upd(); }, x => x.toFixed(1) + '°'));
     }
     sec('Tips').append(note('Line the photo up with the eyes and chin using Size and the two moves, then fade it so you can see both. Each photo only shows when you look straight from its side: Front view or Side view. Sculpt over it with a small brush, and use the Face editor for the big proportions.'));
-  });
+  }, { dock: true });
 }
 // ======================================================================================= Project files (.psproj)
 // A whole PocketSculpt project in one file: mesh, rig, weights, animations, shape keys, textures-as-data, scene.
@@ -3850,8 +3863,8 @@ let mode = 'sculpt';
 const TABS = [['sculpt', 'Sculpt'], ['edit', 'Model'], ['paint', 'Paint'], ['rig', 'Rig'], ['pose', 'Pose'], ['weights', 'Weights'], ['render', 'Render'], ['view', 'Object']];
 const BRUSHES = Object.entries(BRUSH_INFO).map(([k, v]) => [k, v.name]);
 // A bottom-up panel (like Blender's popovers): title, close, then whatever the builder adds
-function openPanel(title, build) {
-  closeSheet(); const sh = document.createElement('div'); sh.className = 'sheet panel'; sh.id = 'sheet';
+function openPanel(title, build, opts = {}) {
+  closeSheet(); const sh = document.createElement('div'); sh.className = 'sheet panel' + (opts.dock ? ' dock' : ''); sh.id = 'sheet';
   sh.innerHTML = '<header><h2></h2><button class="chip" id="closeSheet">Done</button></header><div class="list"></div>'; sh.querySelector('h2').textContent = title;
   const L = sh.querySelector('.list'); const sec = (name) => { const h = document.createElement('h4'); h.textContent = name; L.append(h); const g = document.createElement('div'); g.className = 'pgrid'; L.append(g); return g; };
   build(sec, L); $('#app').append(sh); sh.querySelector('#closeSheet').onclick = () => { closeSheet(); buildStrip(); refresh(); }; refresh();
