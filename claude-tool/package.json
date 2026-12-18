@@ -1,0 +1,13 @@
+{
+  "name": "pocketsculpt-claude-tool",
+  "version": "1.0.0",
+  "description": "PocketSculpt as a command-line sculpting tool for Claude: open a rigged GLB, sculpt the face, save a GLB with the rig and animations untouched.",
+  "type": "module",
+  "bin": { "pocketsculpt": "ps.mjs" },
+  "dependencies": {
+    "@gltf-transform/core": "4.5.1",
+    "@gltf-transform/extensions": "4.5.1",
+    "draco3d": "1.5.7"
+  },
+  "license": "MIT"
+}

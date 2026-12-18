@@ -127,7 +127,7 @@ input.name{height:44px;flex:1;min-width:110px;border-radius:12px;border:1px soli
     <div class="tabs" id="tabs"></div>
   </div>
 </div>
-<input type="file" id="file" accept=".glb,.gltf,.fbx,.bvh,model/gltf-binary,application/octet-stream" multiple hidden>
+<input type="file" id="file" accept=".glb,.gltf,.fbx,.bvh,.psproj,model/gltf-binary,application/octet-stream" multiple hidden>
 
 <script src="android.js"></script>
 <script src="lib/three.min.js"></script>
@@ -2930,6 +2930,34 @@ function deleteButton(r, after) { const del = document.createElement('span'); de
   return del; }
 
 // ======================================================================================= GLB import / export
+// ======================================================================================= Project files (.psproj)
+// A whole PocketSculpt project in one file: mesh, rig, weights, animations, shape keys, textures-as-data, scene.
+// Made so a project can move between devices, and between Claude's sculpting tool and the phone.
+function psEncode(v) {
+  if (ArrayBuffer.isView(v)) { const u = new Uint8Array(v.buffer, v.byteOffset, v.byteLength); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return { __ta: v.constructor.name, b64: btoa(s) }; }
+  if (Array.isArray(v)) return v.map(psEncode);
+  if (v && typeof v === 'object' && !(v instanceof Blob)) { const o = {}; for (const k in v) if (typeof v[k] !== 'function') o[k] = psEncode(v[k]); return o; }
+  return v;
+}
+function psDecode(v) {
+  if (Array.isArray(v)) return v.map(psDecode);
+  if (v && typeof v === 'object') { if (v.__ta) { const s = atob(v.b64), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); const C = self[v.__ta] || Float32Array; return new C(u.buffer); } const o = {}; for (const k in v) o[k] = psDecode(v[k]); return o; }
+  return v;
+}
+async function projectFileBytes() {
+  const json = JSON.stringify({ format: 'pocketsculpt-project', version: 1, name: projectName, savedAt: Date.now(), data: psEncode(capture()) });
+  if (typeof CompressionStream === 'function') return new Uint8Array(await new Response(new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+  return new TextEncoder().encode(json);
+}
+async function saveProjectFile() { if (!M && WS !== '2d') return; try { const b = await projectFileBytes(); await saveBlob(new Blob([b], { type: 'application/octet-stream' }), safeName() + '.psproj'); } catch (e) { console.error(e); toast('Couldn’t make the project file: ' + e.message); } }
+async function openProjectFile(buf, fileName) {
+  let u = new Uint8Array(buf);
+  if (u[0] === 0x1f && u[1] === 0x8b) u = new Uint8Array(await new Response(new Blob([u]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+  const j = JSON.parse(new TextDecoder().decode(u)); if (j.format !== 'pocketsculpt-project') throw new Error('not a PocketSculpt project file');
+  const id = 'p' + Date.now(), name = j.name || (fileName || 'Project').replace(/\.psproj$/i, '');
+  await dbDo('readwrite', st => st.put({ id, name, savedAt: Date.now(), data: psDecode(j.data) }));
+  closeSheet(); const ok = await openProject(id); if (ok) toast(`Opened “${name}”. It’s saved on this device too.`); return ok;
+}
 // ======================================================================================= Full anatomical skeleton (game-engine layout)
 // Joint centres come from the MakeHuman base mesh's joint helpers (hip sockets, knees, ankles, shoulders, elbows, wrists, every knuckle),
 // which sit where the real joints are inside the body. The extra bones a game skeleton has are placed by anatomy:
@@ -3413,12 +3441,13 @@ async function importRigged(root, name, opts, again, kind) { root.updateMatrixWo
 $('#file').addEventListener('change', async e => {
   const files = [...e.target.files]; e.target.value = ''; const f = files[0]; if (!f) return;
   if (files.length > 1 || /\.bvh$/i.test(f.name)) { await importAnimFiles(files); return; }
-  if (!/\.(glb|gltf|fbx)$/i.test(f.name)) { toast('Pick a .glb, .gltf or .fbx file.'); return; }
+  if (/\.psproj$/i.test(f.name)) { try { await openProjectFile(await f.arrayBuffer(), f.name); } catch (err) { console.error(err); toast('Couldn’t open that project file: ' + err.message); } return; }
+  if (!/\.(glb|gltf|fbx)$/i.test(f.name)) { toast('Pick a .glb, .gltf, .fbx or .psproj file.'); return; }
   try {
     const buf = await f.arrayBuffer();
     if (/\.fbx$/i.test(f.name)) { toast('Opening ' + f.name + '…'); await tick(); await importFbx(buf, f.name.replace(/\.[^.]+$/, '')); return; }
-    if (FBX_ANIM_ONLY || (M && M.bones)) { const g = await new Promise((res, rej) => new T.GLTFLoader().parse(buf, '', res, rej)); if (g.animations && g.animations.length) { await importGltfAnimated(g, f.name.replace(/\.[^.]+$/, '')); return; } FBX_ANIM_ONLY = false; }
-    const gltf = await new Promise((res, rej) => new T.GLTFLoader().parse(buf, '', res, rej));
+    const gltf = await new Promise((res, rej) => new T.GLTFLoader().parse(buf, '', res, rej)); let skinned = false; gltf.scene.traverse(o => { if (o.isSkinnedMesh) skinned = true; });
+    if (gltf.animations && gltf.animations.length && (FBX_ANIM_ONLY || (M && M.bones) || skinned)) { await importGltfAnimated(gltf, f.name.replace(/\.[^.]+$/, '')); return; } FBX_ANIM_ONLY = false;
     importScene(gltf.scene, f.name.replace(/\.[^.]+$/, ''));
   } catch (err) { console.error(err); toast('Couldn’t read that file: ' + (err.message || err)); }
 });
@@ -4467,7 +4496,7 @@ function objectMenu() { const o = activeSlot(); openPanel('Object · ' + (o ? o.
   sec('Transform axis').append(...[[null, 'Free'], ['x', 'X'], ['y', 'Y'], ['z', 'Z']].map(([a, l]) => chip(l, () => { S.objAxis = a; saveSettings(); }, { on: () => S.objAxis === a }))); }); }
 function viewMenu() { openPanel('View', sec => { sec('Frame').append(chip('Frame all', () => { closeSheet(); frameAll(); }), chip('Frame active', () => { closeSheet(); const b = new T.Box3().setFromBufferAttribute(M.geo.attributes.position), r = b.getSize(new T.Vector3()).length() / 2; b.getCenter(CAM.pivot); CAM.dist = Math.max(0.2, r * 2.6); applyCam(); }));
   sec('Viewpoint (numpad)').append(...Object.keys(VIEWS).map(v => chip(v, () => { CAM.yaw = VIEWS[v][0]; CAM.pitch = VIEWS[v][1]; applyCam(); }))); }); }
-function fileMenu() { openPanel('File', sec => { sec('Project').append(chip('New', () => { closeSheet(); showSplash(); }), chip('Save', () => { closeSheet(); save(false); }, { acc: true }), chip('Open…', () => { closeSheet(); openSheet(); }));
+function fileMenu() { openPanel('File', sec => { sec('Project').append(chip('New', () => { closeSheet(); showSplash(); }), chip('Save', () => { closeSheet(); save(false); }, { acc: true }), chip('Open…', () => { closeSheet(); openSheet(); }), chip('Save project file…', () => { closeSheet(); saveProjectFile(); }), chip('Open project file…', () => { closeSheet(); $('#file').click(); }));
   sec('Import / export').append(chip('Import GLB / FBX…', () => { closeSheet(); $('#file').click(); }), chip('Animations (library, Mixamo, files)…', () => { closeSheet(); animLibraryPanel(); }), chip('Export GLB · whole scene', () => { closeSheet(); exportSceneGlb(); }, { enabled: () => !!M }), chip('Export GLB · active object', () => { closeSheet(); exportGlb(); }, { enabled: () => !!M }),
     note('Whole scene: every visible object with its rig and animation, hair as strands, scattered objects as meshes, baked cloth and rigid bodies as animation. Opens in Blender, Unity, Godot and three.js.')); }); }
 function objectStripUI(add) {
@@ -5937,7 +5966,7 @@ function gpTitle() {
   if (!M) { const keep = [projectId, projectName]; await loadBase('sphere'); [projectId, projectName] = keep; }
   if (WS === '3d') setMode('sculpt'); else { setMode('gdraw'); gpFit(); } frameModel(); $('#loading').remove();
   showSplash();
-  window.PS = { get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, bakeNormalMap, hiSnapshot, nrmSet, get NRM_FLIPY() { return NRM_FLIPY; }, set NRM_FLIPY(v) { NRM_FLIPY = v; }, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, importBvh, animLibraryPanel, importAnimFiles, mocapIndex, bvhRoot, rigRoles, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
+  window.PS = { agent: { get cam() { return cam; }, sculptHit, pushUndo, sculptSnapshotEntry, doUndo, doRedo, get undoN() { return undoStack.length; }, writeAll, capture, projectFileBytes, openProjectFile, symCentreX, makeMat, applyCam, get mode() { return mode; } }, get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, bakeNormalMap, hiSnapshot, nrmSet, get NRM_FLIPY() { return NRM_FLIPY; }, set NRM_FLIPY(v) { NRM_FLIPY = v; }, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, importBvh, animLibraryPanel, importAnimFiles, mocapIndex, bvhRoot, rigRoles, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
 })();
 }
 </script>
