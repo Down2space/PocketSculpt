@@ -1264,7 +1264,7 @@ async function solveWeights(progress) {
     if (!f && cb[o] >= 0) { S_.b[so] = cb[o]; S_.w[so] = 1; }
     sRenorm(S_, v);
   }
-  twistSplit(S_); headRigid(S_); jawSplit(S_); return S_;
+  twistSplit(S_); headRigid(S_); clavicleTrim(S_); jawSplit(S_); return S_;
 }
 let binding = false;
 async function startBind() {
@@ -2577,13 +2577,31 @@ async function humanData() {
 function morphHuman(H, P) {
   const out = H.pos.slice(), add = (name, w) => { if (Math.abs(w) < 1e-4) return; const t = H.T[name]; for (let k = 0; k < t.i.length; k++) { const v = t.i[k] * 3; out[v] += t.d[k * 3] * t.s * w; out[v + 1] += t.d[k * 3 + 1] * t.s * w; out[v + 2] += t.d[k * 3 + 2] * t.s * w; } };
   const g = P.gender;
-  for (const [sex, w] of [['female', 1 - g], ['male', g]]) {
-    add(sex, w);
-    add(sex + (P.muscle < 0 ? '-minmuscle-averageweight' : '-maxmuscle-averageweight'), w * Math.abs(P.muscle));
-    add(sex + (P.weight < 0 ? '-averagemuscle-minweight' : '-averagemuscle-maxweight'), w * Math.abs(P.weight));
-    add(sex + (P.height < 0 ? '-minheight' : '-maxheight'), w * Math.abs(P.height));
-  }
+  let grow = 0;
+  for (const [sex, w0] of [['female', 1 - g], ['male', g]]) { const A = ageWeights(sex, P.age); grow += w0 * A.grow; for (const [age, aw] of A.w) {
+    const w = w0 * aw, sx = sex + age; if (w < 1e-4) continue;
+    add(sx, w);
+    add(sx + (P.muscle < 0 ? '-minmuscle-averageweight' : '-maxmuscle-averageweight'), w * Math.abs(P.muscle));
+    add(sx + (P.weight < 0 ? '-averagemuscle-minweight' : '-averagemuscle-maxweight'), w * Math.abs(P.weight));
+    add(sx + (P.height < 0 ? '-minheight' : '-maxheight'), w * Math.abs(P.height));
+  } }
+  if (grow && Math.abs(grow - 1) > 1e-4) for (let i = 0; i < out.length; i++) out[i] *= grow; // older children: the child body grown to their height
   return out;
+}
+// Age: MakeHuman's baby (1 year) and child bodies, set so the height matches the average child of that age
+// (CDC growth charts, 50th percentile, metres)
+const KID_HEIGHT = { female: [[3, .95], [4, 1.02], [5, 1.09], [6, 1.15], [7, 1.21], [8, 1.27], [9, 1.33], [10, 1.38], [11, 1.44], [12, 1.51], [13, 1.57], [14, 1.6], [15, 1.62], [16, 1.62], [17, 1.63]],
+  male: [[3, .96], [4, 1.03], [5, 1.1], [6, 1.16], [7, 1.22], [8, 1.28], [9, 1.33], [10, 1.38], [11, 1.43], [12, 1.49], [13, 1.56], [14, 1.64], [15, 1.7], [16, 1.74], [17, 1.76]] };
+const SHAPE_HEIGHT = { female: [0.602, 1.261, 1.59], male: [0.602, 1.357, 1.73] }; // MakeHuman baby, child, young adult
+// Children keep a child's build throughout (no adult shapes mixed in): from 3 to about 8 it moves from MakeHuman's
+// 1-year-old shape to its child shape, and older children are that child body grown to their height.
+function ageWeights(sex, age) {
+  if (age == null || age >= 18) return { w: [['', 1]], grow: 1 };
+  const t = KID_HEIGHT[sex], a = Math.max(t[0][0], Math.min(t[t.length - 1][0], age)); let h = t[0][1];
+  for (let i = 0; i < t.length - 1; i++) if (a >= t[i][0] && a <= t[i + 1][0]) { h = t[i][1] + (t[i + 1][1] - t[i][1]) * (a - t[i][0]) / (t[i + 1][0] - t[i][0]); break; }
+  const [hb, hc, hy] = SHAPE_HEIGHT[sex], cl = x => Math.max(0, Math.min(1, x));
+  if (h <= hc) { const wb = cl((hc - h) / (hc - hb)); return { w: [['-baby', wb], ['-child', 1 - wb]], grow: 1 }; }
+  return { w: [['-child', 1]], grow: h / hc };
 }
 const humanJointPos = (H, X, name) => { const l = H.joints[name], p = [0, 0, 0]; for (const v of l) { p[0] += X[v * 3]; p[1] += X[v * 3 + 1]; p[2] += X[v * 3 + 2]; } return p.map(x => x / l.length); };
 function humanSkeleton(H, X) {
@@ -2638,7 +2656,10 @@ async function humanBase(kind, P) {
 }
 const BODY_PARAMS = [['gender', 'Gender', 0, 1, 0, v => v < .15 ? 'Female' : v > .85 ? 'Male' : Math.round(v * 100) + '% male'], ['height', 'Height', -1, 1, 0, sgn], ['muscle', 'Muscle', -1, 1, 0, sgn], ['weight', 'Weight', -1, 1, 0, sgn]];
 function sgn(v) { return (v > 0 ? '+' : '') + Math.round(v * 100); }
+const KID_PARAMS = g => [['age', 'Age', 3, 12, 8, v => Math.round(v) + ' years'], ...BODY_PARAMS.map(p => p[0] === 'gender' ? [...p.slice(0, 4), g, p[5]] : p)];
 const BASES = {
+  girl: { name: 'Girl', desc: 'Realistic child body, ages 3–12, rig ready', icon: 'female', human: 'body', params: KID_PARAMS(0) },
+  boy: { name: 'Boy', desc: 'Realistic child body, ages 3–12, rig ready', icon: 'human', human: 'body', params: KID_PARAMS(1) },
   female: { name: 'Female body', desc: 'Realistic anatomy, fingers and toes, rig ready', icon: 'female', human: 'body', params: BODY_PARAMS.map(p => p[0] === 'gender' ? [...p.slice(0, 4), 0, p[5]] : p) },
   male: { name: 'Male body', desc: 'Realistic anatomy, fingers and toes, rig ready', icon: 'human', human: 'body', params: BODY_PARAMS.map(p => p[0] === 'gender' ? [...p.slice(0, 4), 1, p[5]] : p[0] === 'muscle' ? [...p.slice(0, 4), .35, p[5]] : p) },
   head: { name: 'Head bust', desc: 'Realistic head and shoulders for portraits', icon: 'head', human: 'bust', params: BODY_PARAMS.filter(p => p[0] !== 'height').map(p => p[0] === 'gender' ? [...p.slice(0, 4), .5, p[5]] : p) },
@@ -2734,10 +2755,10 @@ const ICONS = {
 };
 const svg = k => `<svg viewBox="0 0 48 48" aria-hidden="true">${ICONS[k] || ''}</svg>`;
 const TYPES = [
-  { key: 'sculpt', name: 'Sculpting', desc: 'Shape clay with brushes', bases: ['male', 'female', 'toonMale', 'toonFemale', 'head', 'hand', 'wolf', 'rock', 'sphere', 'cube', 'cylinder', 'plane'] },
-  { key: 'character', name: 'Character', desc: 'A body ready to rig', bases: ['male', 'female', 'toonMale', 'toonFemale', 'hand', 'wolf'] },
-  { key: 'animation', name: 'Animation', desc: 'Rigged, keyed, played back', bases: ['male', 'female', 'toonMale', 'toonFemale'] },
-  { key: 'paint', name: 'Painting', desc: 'Colour and materials', bases: ['male', 'female', 'toonMale', 'toonFemale', 'head', 'wolf', 'tree', 'rock', 'sphere'] },
+  { key: 'sculpt', name: 'Sculpting', desc: 'Shape clay with brushes', bases: ['male', 'female', 'boy', 'girl', 'toonMale', 'toonFemale', 'head', 'hand', 'wolf', 'rock', 'sphere', 'cube', 'cylinder', 'plane'] },
+  { key: 'character', name: 'Character', desc: 'A body ready to rig', bases: ['male', 'female', 'boy', 'girl', 'toonMale', 'toonFemale', 'hand', 'wolf'] },
+  { key: 'animation', name: 'Animation', desc: 'Rigged, keyed, played back', bases: ['male', 'female', 'boy', 'girl', 'toonMale', 'toonFemale'] },
+  { key: 'paint', name: 'Painting', desc: 'Colour and materials', bases: ['male', 'female', 'boy', 'girl', 'toonMale', 'toonFemale', 'head', 'wolf', 'tree', 'rock', 'sphere'] },
   { key: '2d', name: '2D Animation', desc: 'Grease Pencil: draw, cut-out', bases: [] },
   { key: 'model', name: 'Modeling', desc: 'Low-poly shapes for Edit Mode', bases: ['mCube', 'mPlane', 'mGrid', 'mCircle', 'mCylinder', 'mCone', 'mUVSphere', 'mIcoSphere', 'mTorus', 'tree', 'rock'] }
 ];
@@ -3058,6 +3079,20 @@ function headRigid(S_) {
     for (let k = 0; k < SLOTS; k++) { const b = S_.b[o + k]; if (b === hi) hs = o + k; else if (b >= 0 && !keep.has(b)) { const x = S_.w[o + k] * f; S_.w[o + k] -= x; moved += x; } }
     if (moved < 1e-5) continue; if (hs < 0) { for (let k = 0; k < SLOTS; k++) if (S_.b[o + k] < 0) { hs = o + k; S_.b[hs] = hi; S_.w[hs] = 0; break; } if (hs < 0) { hs = o; for (let k = 1; k < SLOTS; k++) if (S_.w[o + k] < S_.w[hs]) hs = o + k; S_.b[hs] = hi; S_.w[hs] = 0; } }
     S_.w[hs] += moved; sRenorm(S_, v); }
+}
+// The collarbone: automatic weights spread it over the whole upper chest, so a shrug (arms up) dragged the pecs with it.
+// The chest in front, below the collarbone line, goes back to the chest bone; the top of the shoulder stays with the collarbone.
+function clavicleTrim(S_) {
+  const J = M.joints, P = M.topo.wPos, n = M.topo.nw;
+  J.forEach((j, ci) => { if (!/^(clavicle|shoulder)_?[lr]$/i.test(j.name) || j.parent < 0) return; const ui = J.findIndex(k => k.parent === ci); if (ui < 0) return;
+    const a = j.p, b = J[ui].p, ch = j.parent, sc = Math.max(0.3, a.distanceTo(b) / 0.16), dx = b.x - a.x;
+    const ss = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+    for (let v = 0; v < n; v++) { const o = v * SLOTS; let cs = -1, ps = -1; for (let k = 0; k < SLOTS; k++) { if (S_.b[o + k] === ci) cs = o + k; else if (S_.b[o + k] === ch) ps = o + k; } if (cs < 0) continue;
+      const x = P[v * 3], y = P[v * 3 + 1], z = P[v * 3 + 2], t = Math.abs(dx) > 1e-6 ? Math.max(0, Math.min(1, (x - a.x) / dx)) : 0, lineY = a.y + (b.y - a.y) * t;
+      const below = ss(lineY - 0.015 * sc, lineY - 0.06 * sc, y), front = ss(a.z - 0.02 * sc, a.z + 0.02 * sc, z), inner = 1 - ss(0.75, 1.0, t); // in front, below the line, not at the armpit
+      const f = below * front * inner; if (f < 1e-3) continue; const m = S_.w[cs] * f; S_.w[cs] -= m;
+      if (ps < 0) { for (let k = 0; k < SLOTS; k++) if (S_.b[o + k] < 0) { ps = o + k; S_.b[ps] = ch; S_.w[ps] = 0; break; } if (ps < 0) { S_.w[cs] += m; continue; } }
+      S_.w[ps] += m; sRenorm(S_, v); } });
 }
 // ======================================================================================= BVH import + free motion-capture library
 // BVH is the plain-text mocap format (Blender: File → Import → Motion Capture). The library is 57 clips from the CMU Graphics Lab
@@ -4435,7 +4470,7 @@ function objTap(x, y) { const h = objPick(x, y); if (h && h.i !== SCN.active) ob
 // ---- add, duplicate, delete, hide, parent
 function addObjectPanel() {
   openPanel('Add object', sec => {
-    const groups = [['Characters', ['female', 'male', 'toonMale', 'toonFemale', 'head', 'hand']], ['Creatures and props', ['wolf', 'tree', 'rock']], ['Sculpt shapes', ['sphere', 'cube', 'cylinder', 'cone', 'torus', 'plane']], ['Low-poly (Edit Mode)', Object.keys(BASES).filter(k => BASES[k].poly)]];
+    const groups = [['Characters', ['female', 'male', 'girl', 'boy', 'toonMale', 'toonFemale', 'head', 'hand']], ['Creatures and props', ['wolf', 'tree', 'rock']], ['Sculpt shapes', ['sphere', 'cube', 'cylinder', 'cone', 'torus', 'plane']], ['Low-poly (Edit Mode)', Object.keys(BASES).filter(k => BASES[k].poly)]];
     for (const [g, keys] of groups) { const a = sec(g); for (const k of keys) if (BASES[k]) a.append(chip(BASES[k].name, async () => { closeSheet(); await addObject(k); })); }
     sec('').append(note('New objects are placed beside the others. Tap an object in Object mode, or in the Outliner, to make it active.'));
   });
