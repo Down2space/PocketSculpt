@@ -1076,8 +1076,8 @@ function humanoidTemplate() {
     pushUndo(jointEntry(before)); refresh(); dirty(); toast('Skeleton for this base placed. Tap Bind.'); return;
   }
   const before = jointsSnapshot(), b = new T.Box3().setFromBufferAttribute(M.geo.attributes.position);
-  const h = b.max.y - b.min.y, y0 = b.min.y, cz = (b.min.z + b.max.z) / 2, half = (b.max.x - b.min.x) / 2, tpose = (b.max.x - b.min.x) > h * 0.6;
-  const P = (x, fy, dz = 0) => new T.Vector3(x, y0 + fy * h, cz + dz * h);
+  const h = b.max.y - b.min.y, y0 = b.min.y, cz = (b.min.z + b.max.z) / 2, cxm = (b.min.x + b.max.x) / 2, half = (b.max.x - b.min.x) / 2, tpose = (b.max.x - b.min.x) > h * 0.6;
+  const P = (x, fy, dz = 0) => new T.Vector3(cxm + x, y0 + fy * h, cz + dz * h); // on the model, wherever it stands
   M.joints = []; const A = (n, par, p, d = true) => { M.joints.push({ name: n, parent: par, p, deform: d }); return M.joints.length - 1; };
   const hips = A('hips', -1, P(0, .5)), spine = A('spine', hips, P(0, .6)), chest = A('chest', spine, P(0, .71)), neck = A('neck', chest, P(0, .82)), head = A('head', neck, P(0, .87));
   A('head_end', head, P(0, 1), false);
@@ -4458,9 +4458,14 @@ function fbxClipToChannels(root, clip, fbxBones, map, scale, restWorld) {
       const prev = keys(chPath(m.name, 'q', 0)).length ? keys(chPath(m.name, 'q', 0)).at(-1).v * part.w + keys(chPath(m.name, 'q', 1)).at(-1).v * part.x + keys(chPath(m.name, 'q', 2)).at(-1).v * part.y + keys(chPath(m.name, 'q', 3)).at(-1).v * part.z : 1;
       const sg = prev < 0 ? -1 : 1;
       for (const bn of m.inter ? [...m.inter, m.name] : [m.name]) [part.w, part.x, part.y, part.z].forEach((v, k) => keys(chPath(bn, 'q', k)).push({ f, v: v * sg, ip: 'linear', ht: 'vector', hl: [-1, 0], hr: [1, 0] })); }
-    if (root0) { fbxBones[root0.fbx].getWorldPosition(pos); pos.sub(restWorld[root0.fbx].p).multiplyScalar(scale); [pos.x, pos.y, pos.z].forEach((v, k) => keys(chPath(root0.name, 'l', k)).push({ f, v, ip: 'linear', ht: 'vector', hl: [-1, 0], hr: [1, 0] })); }
+    if (root0 && !root0.exact) { fbxBones[root0.fbx].getWorldPosition(pos); pos.sub(restWorld[root0.fbx].p).multiplyScalar(scale); [pos.x, pos.y, pos.z].forEach((v, k) => keys(chPath(root0.name, 'l', k)).push({ f, v, ip: 'linear', ht: 'vector', hl: [-1, 0], hr: [1, 0] })); }
+    if (map.length && map[0].exact) { const Wp = []; for (const m of map) Wp[m.app] = fbxBones[m.fbx].getWorldPosition(new T.Vector3()).sub(restWorld[m.fbx].p).multiplyScalar(scale).add(M.joints[m.app].p);
+      for (const m of map) { const pa = m.appParent, rl = pa >= 0 ? M.joints[m.app].p.clone().sub(M.joints[pa].p) : M.joints[m.app].p.clone(), l = pa >= 0 && Wp[pa] ? Wp[m.app].clone().sub(Wp[pa]).applyQuaternion(d[pa].clone().invert()).sub(rl) : Wp[m.app].clone().sub(M.joints[m.app].p);
+        [l.x, l.y, l.z].forEach((v, k) => keys(chPath(m.name, 'l', k)).push({ f, v, ip: 'linear', ht: 'vector', hl: [-1, 0], hr: [1, 0] })); } }
   }
-  mixer.stopAllAction(); mixer.uncacheRoot(root); for (const c of ch.values()) fcHandles(c);
+  mixer.stopAllAction(); mixer.uncacheRoot(root);
+  for (const c of ch.values()) { const k = c.keys; if (k.length < 3) continue; const out = [k[0]]; for (let i = 1; i < k.length - 1; i++) { const a = out[out.length - 1], b = k[i + 1], u = (k[i].f - a.f) / (b.f - a.f); if (Math.abs(a.v + (b.v - a.v) * u - k[i].v) > 6e-4) out.push(k[i]); } out.push(k[k.length - 1]); c.keys = out; } // fewer keys, same motion
+  for (const c of ch.values()) fcHandles(c);
   return { ch, frames: nf };
 }
 // Read a skeleton by its shape, the way you would: the hips are where both legs and the spine meet; legs go down, the spine goes up
@@ -4486,7 +4491,9 @@ function rigRoles(J) { // J: [{ p: Vector3, parent }] → { role: index }
 function fbxRestWorld(bones) { return bones.map(b => { b.updateMatrixWorld(true); return { q: b.getWorldQuaternion(new T.Quaternion()), p: b.getWorldPosition(new T.Vector3()) }; }); }
 function fbxApplyClips(root, clips, fbxBones, restWorld, scale, name) {
   const appKey = rigKeys(M.bones.map(b => b.name)), fbxKey = rigKeys(fbxBones.map(b => b.name)), appIdx = new Map(appKey.map((k, i) => [k, i])), map = [], used = new Set();
-  fbxBones.forEach((b, i) => { const a = appIdx.get(fbxKey[i]); if (a !== undefined && !used.has(a)) { used.add(a); map.push({ fbx: i, app: a, name: M.bones[a].name }); } });
+  const san = s => (s || '').replace(/[.:\/\[\]]/g, '_'), appByName = new Map(M.bones.map((b, i) => [san(b.name), i])); let exact = 0; fbxBones.forEach((b, i) => { const a = appByName.get(san(b.name)); if (a !== undefined && !used.has(a)) { used.add(a); map.push({ fbx: i, app: a, name: M.bones[a].name, exact: true }); exact++; } });
+  if (exact < M.bones.length * 0.8) { map.length = 0; used.clear(); } // the same rig as the file: every bone by its own name, no retargeting
+  if (!map.length) fbxBones.forEach((b, i) => { const a = appIdx.get(fbxKey[i]); if (a !== undefined && !used.has(a)) { used.add(a); map.push({ fbx: i, app: a, name: M.bones[a].name }); } });
   // names didn't tell us enough (your own rig: bone_5_R…): match the rest by skeleton shape
   if (map.length < 10) { const JA = M.joints.map(j => ({ p: j.p, parent: j.parent })), bi = new Map(fbxBones.map((b, i) => [b, i])), JF = fbxBones.map((b, i) => ({ p: restWorld[i].p, parent: bi.has(b.parent) ? bi.get(b.parent) : -1 }));
     const ra = rigRoles(JA), rf = rigRoles(JF), usedF = new Set(map.map(m => m.fbx)); let byShape = 0;
@@ -4498,14 +4505,14 @@ function fbxApplyClips(root, clips, fbxBones, restWorld, scale, name) {
   // rest-pose correction: a T-pose animation on an A-pose body — each bone points the way the source bone points, not just turns by the same amount
   const byApp = new Map(map.map(m => [m.app, m])), kids = a => map.filter(c => c.appParent === a);
   const prefer = m => { const ks = kids(m.app); if (!ks.length) return null; const want = { hips: 'spine', spine: 'chest', chest: 'neck', neck: 'head', head: 'head_end' }[appKey[m.app]]; return ks.find(c => appKey[c.app] === want) || (ks.length === 1 ? ks[0] : null); };
-  for (const m of map) { const c = prefer(m); m.rc = new T.Quaternion(); if (!c) continue;
+  for (const m of map) { const c = prefer(m); m.rc = new T.Quaternion(); if (!c || m.exact) continue;
     const da = M.joints[c.app].p.clone().sub(M.joints[m.app].p), df = restWorld[c.fbx].p.clone().sub(restWorld[m.fbx].p); if (da.lengthSq() < 1e-12 || df.lengthSq() < 1e-12) continue; m.rc.setFromUnitVectors(da.normalize(), df.normalize()); }
   for (const m of map) if (!prefer(m) && m.appParent >= 0 && byApp.get(m.appParent)) m.rc.copy(byApp.get(m.appParent).rc); // hands, feet, head follow their parent's alignment
   // collarbones copy how far the source's collarbone moves from its own rest, not the way it points: skeletons draw the collarbone
   // differently (CMU runs it up and out, ours is nearly level), and matching its direction hikes both shoulders into a shrug
   // the same for the spine, neck and head: both skeletons stand straight at rest, but each draws its neck at its own lean, so matching
   // the neck's direction tips the head back (chin to the sky)
-  if (FBX_CLAV_DELTA) for (const m of map) { const nm = M.bones[m.app].name, k = appKey[m.app]; if ((/clavicle|shoulder|collar/i.test(nm) && !/upper|arm_?0|twist/i.test(nm)) || /^(spine|chest|neck|head)/.test(k) || /spine|chest|neck|head/i.test(nm) && !/end/i.test(nm)) m.rc.identity(); }
+  if (FBX_CLAV_DELTA) for (const m of map) { if (m.exact) continue; const nm = M.bones[m.app].name, k = appKey[m.app]; if ((/clavicle|shoulder|collar/i.test(nm) && !/upper|arm_?0|twist/i.test(nm)) || /^(spine|chest|neck|head)/.test(k) || /spine|chest|neck|head/i.test(nm) && !/end/i.test(nm)) m.rc.identity(); }
   const before = nlaSnap ? nlaSnap() : null; let first = null;
   clips.forEach((clip, i) => { const { ch, frames } = fbxClipToChannels(root, clip, fbxBones, map, scale, restWorld), nm = (clip.name && clip.name !== 'mixamo.com' ? clip.name : name) + (clips.length > 1 && !clip.name ? ' ' + (i + 1) : '');
     A.actions.push({ name: nm, ch: cloneCh(ch) }); if (!first) first = { ch, frames, nm }; });
@@ -4516,10 +4523,42 @@ function fbxApplyClips(root, clips, fbxBones, restWorld, scale, name) {
 let FBX_ANIM_ONLY = false; let FBX_CLAV_DELTA = true;
 async function importFbx(buf, name, opts = {}) { const root = new T.FBXLoader().parse(buf, ''); fbxFixMaterials(root); return importRigged(root, name, opts, o => importFbx(buf, name, o), 'FBX'); }
 async function importGltfAnimated(gltf, name, opts = {}) { gltf.scene.animations = gltf.animations; return importRigged(gltf.scene, name, opts, o => importGltfAnimated(gltf, name, o), 'GLB'); }
+// Rigs from Blender (Rigify, Auto-Rig Pro…) carry hundreds of helper bones — controls, IK targets, MCH machinery, ORG copies, the
+// metarig — and empty widget shapes. Only the bones that actually move the mesh matter: keep those, each re-linked to its nearest
+// kept ancestor; the animation is still read from the full rig, so everything the helpers did is baked into the kept bones.
+function fbxPrune(root, skin) {
+  const sk = skin.skeleton, B = sk.bones, n = B.length, used = new Uint8Array(n); const meshes = []; root.traverse(o => { if (o.isSkinnedMesh && o.skeleton === sk) meshes.push(o); });
+  for (const m of meshes) { const SI = m.geometry.attributes.skinIndex, SW = m.geometry.attributes.skinWeight; if (!SI || !SW) continue; for (let i = 0; i < SW.array.length; i++) if (SW.array[i] > 1e-4) used[SI.array[i]] = 1; }
+  const empties = []; root.traverse(o => { if (o.isMesh && !o.isSkinnedMesh && o.geometry && (!o.geometry.attributes.position || o.geometry.attributes.position.count === 0)) empties.push(o); }); for (const o of empties) o.visible = false, o.geometry = new T.BufferGeometry(), o.isMesh = false; // rig widgets: not part of the body
+  const keepN = used.reduce((a, b) => a + b, 0); if (!keepN || keepN > n * 0.8) return null;
+  const re = new Int32Array(n).fill(-1), keep = [], inv = []; B.forEach((b, i) => { if (used[i]) { re[i] = keep.length; keep.push(b); inv.push(sk.boneInverses[i]); } });
+  for (const m of meshes) { const SI = m.geometry.attributes.skinIndex; if (!SI) continue; const SW = m.geometry.attributes.skinWeight; for (let i = 0; i < SI.array.length; i++) SI.array[i] = SW.array[i] > 1e-4 ? re[SI.array[i]] : 0; SI.needsUpdate = true; m.skeleton = new T.Skeleton(keep, inv); }
+  // only the kept bones and their ancestors need animating: drop every other track, and the parts of the file nothing uses
+  const need = new Set(); for (const b of keep) { let p = b; while (p && p !== root) { need.add(p); p = p.parent; } } for (const m of meshes) { let p = m; while (p && p !== root) { need.add(p); p = p.parent; } }
+  const names = new Set([...need].map(o => o.name)); root.animations = (root.animations || []).map(c => new T.AnimationClip(c.name, c.duration, c.tracks.filter(t => names.has(T.PropertyBinding.parseTrackName(t.name).nodeName))));
+  const drop = []; root.traverse(o => { if (o !== root && !need.has(o) && o.parent && (o.parent === root || need.has(o.parent))) drop.push(o); }); for (const o of drop) o.parent.remove(o);
+  // re-link: a kept bone whose kept ancestors are all gone (Rigify hangs DEF bones off ORG/MCH helpers) joins the kept bone whose tip
+  // is nearest its base — the thigh under the hips, the upper arm under the shoulder — so the chain moves as one body again
+  const kSet = new Set(keep), wp = b => b.getWorldPosition(new T.Vector3()), keptParent = b => { let p = b.parent; while (p && !kSet.has(p)) p = p.parent; return p || null; };
+  const tip = b => { const c = b.children.find(x => x.isBone); return c ? wp(c) : wp(b); }, par = new Map(keep.map(b => [b, keptParent(b)])), orphans = keep.filter(b => !par.get(b));
+  const kidsOf = b => keep.filter(x => { let p = par.get(x); while (p) { if (p === b) return true; p = par.get(p); } return false; }).length;
+  if (orphans.length > 1) { const hs = keep.map(wp), cen = hs.reduce((a, v) => a.add(v), new T.Vector3()).multiplyScalar(1 / hs.length), lo = Math.min(...hs.map(v => v.y)), hi = Math.max(...hs.map(v => v.y)), pelvisY = lo + (hi - lo) * 0.45;
+    const named = orphans.filter(b => /(^|[-_.])(hips?|pelvis|spine|root)$/i.test(b.name.replace(/[._-]?0*$/, '')) || /^(DEF[-_.])?spine$/i.test(b.name)), pool = named.length ? named : orphans;
+    const rootB = pool.reduce((a, b) => { const sc = x => { const v = wp(x); return Math.hypot(v.x - cen.x, v.z - cen.z) + Math.abs(v.y - pelvisY); }; return sc(b) < sc(a) ? b : a; }), /* the hips: central, about halfway up */ placed = new Set(keep.filter(b => { let x = b; while (par.get(x)) x = par.get(x); return x === rootB; })); let left = orphans.filter(b => b !== rootB);
+    while (left.length) { let best = null; for (const o of left) for (const c of placed) { const d = tip(c).distanceTo(wp(o)) + 0.35 * wp(c).distanceTo(wp(o)); if (!best || d < best.d) best = { o, c, d }; }
+      best.o.userData.psParent = best.c; par.set(best.o, best.c); for (const b of keep) { let x = b; while (par.get(x)) x = par.get(x); if (x === rootB) placed.add(b); } left = left.filter(b => !placed.has(b)); } }
+  // parents before children (the app builds the skeleton in list order)
+  const ord = [], seen = new Set(), visit = b => { if (seen.has(b)) return; seen.add(b); const pb = b.userData.psParent || par.get(b); if (pb && kSet.has(pb)) visit(pb); ord.push(b); }; keep.forEach(visit);
+  if (ord.some((b, i) => b !== keep[i])) { const at = new Map(keep.map((b, i) => [b, i])), re2 = ord.map(b => at.get(b)), back = new Int32Array(keep.length); re2.forEach((o, nI) => back[o] = nI); const inv2 = ord.map(b => inv[at.get(b)]);
+    for (const m of meshes) { const SI = m.geometry.attributes.skinIndex; if (!SI) continue; for (let i = 0; i < SI.array.length; i++) SI.array[i] = back[SI.array[i]]; SI.needsUpdate = true; m.skeleton = new T.Skeleton(ord, inv2); } }
+  FBX_PRUNED = { from: n, kept: keepN, empties: empties.length, full: sk }; return FBX_PRUNED;
+}
+let FBX_PRUNED = null;
 async function importRigged(root, name, opts, again, kind) { root.updateMatrixWorld(true);
   const clips = root.animations || []; let skin = null, bones = []; root.traverse(o => { if (o.isSkinnedMesh && (!skin || o.geometry.attributes.position.count > skin.geometry.attributes.position.count)) skin = o; if (o.isBone) bones.push(o); });
   // pose the file at its rest (bind) pose before reading anything
   if (skin) { skin.skeleton.pose(); root.updateMatrixWorld(true); bones = skin.skeleton.bones; }
+  const pruned = skin && !opts.animOnly ? fbxPrune(root, skin) : null; if (pruned) { bones = skin.skeleton.bones; clips.length = 0; clips.push(...root.animations); }
   const restWorld = fbxRestWorld(bones);
   let hasMesh = false; root.traverse(o => { if (o.isMesh) hasMesh = true; });
   const animOnly = opts.animOnly ?? FBX_ANIM_ONLY; FBX_ANIM_ONLY = false;
@@ -4543,9 +4582,13 @@ async function importRigged(root, name, opts, again, kind) { root.updateMatrixWo
   importScene(root, name); // mesh, skeleton, weights, materials (same path as GLB)
   if (clips.length && M && M.bones && bones.length) {
     const h1 = (() => { const b = new T.Box3().setFromBufferAttribute(M.geo.attributes.position); return b.max.y - b.min.y; })(), scale = h0 > 0 ? h1 / h0 : 1;
-    setMode('pose'); const n = fbxApplyClips(root, clips, bones, restWorld, scale, name);
+    const rw2 = skin ? bones.map((b, i) => { const m = skin.skeleton.boneInverses[i].clone().invert(), q = new T.Quaternion(), p = new T.Vector3(), sc = new T.Vector3(); m.decompose(p, q, sc); return { q, p }; }) : fbxRestWorld(bones); // rest = each bone's bind matrix: exactly what the mesh was skinned to // the import may have moved the file's objects: read the rest pose again, in the same frame the animation is read in
+    setMode('pose'); const n = fbxApplyClips(root, clips, bones, rw2, scale, name);
     if (n) toast(`Opened ${name} with ${clips.length} animation${clips.length > 1 ? 's' : ''}. Press Play, or pick another in NLA.`);
   }
+  const notes = []; if (pruned) notes.push(`Kept the ${pruned.kept} bones that move the mesh and skipped ${pruned.from - pruned.kept} rig helper bones (controls, IK, MCH/ORG)${pruned.empties ? ' and ' + pruned.empties + ' control shapes' : ''}.`);
+  let noImg = 0; root.traverse(o => { if (o.material) for (const m of [].concat(o.material)) if (m && m.map && !(m.map.image && m.map.image.width)) noImg++; }); if (noImg) notes.push('Its texture image isn’t inside the file: in Blender export with Path Mode “Copy” and the embed button on, or open the image in Paint → Texture.');
+  if (notes.length) setTimeout(() => toast(notes.join(' ')), 2600); FBX_PRUNED = null;
 }
 
 $('#file').addEventListener('change', async e => {
@@ -4561,6 +4604,7 @@ $('#file').addEventListener('change', async e => {
     importScene(gltf.scene, f.name.replace(/\.[^.]+$/, ''));
   } catch (err) { console.error(err); toast('Couldn’t read that file: ' + (err.message || err)); }
 });
+let IMPORT_SHIFT = null;
 function importScene(root, name) {
   root.updateMatrixWorld(true);
   let skin = null; root.traverse(o => { if (o.isSkinnedMesh && (!skin || o.geometry.attributes.position.count > skin.geometry.attributes.position.count)) skin = o; });
@@ -4570,7 +4614,7 @@ function importScene(root, name) {
     const bones = skin.skeleton.bones, inv = skin.skeleton.boneInverses, idx = new Map(bones.map((b, i) => [b, i]));
     const si = geo.attributes.skinIndex.array, sw = geo.attributes.skinWeight.array, used = new Array(bones.length).fill(false);
     for (let k = 0; k < sw.length; k++) if (sw[k] > 0) used[si[k]] = true;
-    bones.forEach((b, i) => { let p = b.parent, pi = -1; while (p && (pi = idx.has(p) ? idx.get(p) : -1) < 0) p = p.parent; joints.push({ name: (b.name || 'bone_' + i).replace(/[.:\/\[\]]/g, '_'), parent: pi, p: new T.Vector3().setFromMatrixPosition(inv[i].clone().invert()), deform: used[i] }); });
+    bones.forEach((b, i) => { let p = b.parent, pi = -1; if (b.userData.psParent && idx.has(b.userData.psParent)) { pi = idx.get(b.userData.psParent); p = null; } while (p && (pi = idx.has(p) ? idx.get(p) : -1) < 0) p = p.parent; joints.push({ name: (b.name || 'bone_' + i).replace(/[.:\/\[\]]/g, '_'), parent: pi, p: new T.Vector3().setFromMatrixPosition(inv[i].clone().invert()), deform: used[i] }); });
     weights = { index: Uint16Array.from(si), weight: Float32Array.from(sw) };
     mats = (Array.isArray(skin.material) ? skin.material : [skin.material]).map(m => m.clone());
   } else {
@@ -4588,6 +4632,7 @@ function importScene(root, name) {
   }
   const b = new T.Box3().setFromBufferAttribute(geo.attributes.position), h = b.max.y - b.min.y;
   if (h > 50 || h < 0.05) { const s = 2 / h; geo.scale(s, s, s); joints.forEach(j => j.p.multiplyScalar(s)); toast('Scaled to fit.'); }
+  { const b2 = new T.Box3().setFromBufferAttribute(geo.attributes.position), c2 = b2.getCenter(new T.Vector3()), h2 = b2.max.y - b2.min.y; if (Math.hypot(c2.x, c2.z) > Math.max(0.5, h2 * 0.5)) { const d = new T.Vector3(-c2.x, 0, -c2.z); geo.translate(d.x, 0, d.z); joints.forEach(j => j.p.add(d)); IMPORT_SHIFT = d; } else IMPORT_SHIFT = null; } // stood far from the centre in its file: bring it to the middle
   projectId = null; projectName = name;
   if (typeof WS !== 'undefined' && WS === '2d') enter3D(); // a model opened from the 2D workspace goes to 3D
   setModel(geo, mats, joints, weights, name); if (!TABS.some(([k]) => k === mode)) setMode('sculpt'); frameModel(); markDirty(); setTimeout(() => offerDecimate(name), 900);
@@ -7080,7 +7125,7 @@ function gpTitle() {
   if (!M) { const keep = [projectId, projectName]; await loadBase('sphere'); [projectId, projectName] = keep; }
   if (WS === '3d') setMode('sculpt'); else { setMode('gdraw'); gpFit(); } frameModel(); $('#loading').remove();
   showSplash();
-  window.PS = { agent: { get cam() { return cam; }, sculptHit, pushUndo, sculptSnapshotEntry, doUndo, doRedo, get undoN() { return undoStack.length; }, writeAll, capture, projectFileBytes, openProjectFile, symCentreX, makeMat, applyCam, get mode() { return mode; } }, get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, set clavDelta(v) { FBX_CLAV_DELTA = v; }, patDraft, patTrace, patternPanel, patShapeHat, PAT, cloPhysics, cloPinMask, get PHYS() { return PHYS; }, accMake, ACC_KINDS, accHead, accFitHat, cloMake, cloBody, cloAnalyze, cloMeasure, CLO_KINDS, cloFollowAll, clothesPanel, cloBuild, cloSolo, bakeNormalMap, hiSnapshot, nrmSet, get NRM_FLIPY() { return NRM_FLIPY; }, set NRM_FLIPY(v) { NRM_FLIPY = v; }, facePanel, FACE, faceDefs, faceSet, faceStart, faceApply, refPanel, REFS, refPick, refView, refFlat, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, importBvh, animLibraryPanel, importAnimFiles, mocapIndex, bvhRoot, rigRoles, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
+  window.PS = { agent: { get cam() { return cam; }, sculptHit, pushUndo, sculptSnapshotEntry, doUndo, doRedo, get undoN() { return undoStack.length; }, writeAll, capture, projectFileBytes, openProjectFile, symCentreX, makeMat, applyCam, get mode() { return mode; } }, get A() { return A; }, HAIR_CACHE, EMIT_CACHE, closeSheet, cloSkinPos, set clavDelta(v) { FBX_CLAV_DELTA = v; }, patDraft, patTrace, patternPanel, patShapeHat, PAT, cloPhysics, cloPinMask, get PHYS() { return PHYS; }, accMake, ACC_KINDS, accHead, accFitHat, cloMake, cloBody, cloAnalyze, cloMeasure, CLO_KINDS, cloFollowAll, clothesPanel, cloBuild, cloSolo, bakeNormalMap, hiSnapshot, nrmSet, get NRM_FLIPY() { return NRM_FLIPY; }, set NRM_FLIPY(v) { NRM_FLIPY = v; }, facePanel, FACE, faceDefs, faceSet, faceStart, faceApply, refPanel, REFS, refPick, refView, refFlat, runDecimate, decimatePanel, SCULPT_COMFORT, setModel, sTop4, importFbx, boneKey, importBvh, animLibraryPanel, importAnimFiles, mocapIndex, bvhRoot, rigRoles, exportSceneGlb, get lastGlb() { return PS_lastGlb; }, objectMenu, viewMenu, fileMenu, physSig, physStale, hairDynShow, clothSelf, colliderSamples, hashSamples, pushOut, physPanel, physBake, physFree, physDefaults, physDisplay, get PHYS() { return PHYS; }, particlesPanel, psysPanel, psysRebuild, hairTool, hairCover, newHair, newScatter, newEmitter, guideLines, activeHair, psysVisibility, emitterEval, smartUV, lscmUnwrap, runUnwrap, applyCornerUVs, texCreate, texModeOn, texTool, texDab, imageEditor, uvPanel, markSeam, texFillAt, tpTris, rasterTri, get TP() { return TP; }, setParent, SCN, objActivate, addObject, duplicateObject, deleteObject, bakeTransform, keyObject, outlinerPanel, parentPanel, objPick, objTool, objDown, objUpdateMatrices, frameAll, captureScene, evalOthers, segments, solveWeights, nlaPushDown, nlaAddStrip, nlaTweak, nlaEval, nlaStripPanel, stripEnd, nlaDelete, cameraPanel, tapFocus, focusDist, ikLimbs, ikAdd, applyIK, ikPick, ikPanel, ikSolveOne, drawIKOverlay, get R() { return R; }, RS, renderImage, renderAnimation, applyRig, addLight, cameraToView, setCamView, renderSync, keyCamera, setWorld, evalCam, viewCam, lightsPanel, lookPanel, worldPanel, outputPanel, lightPanel, deleteLight, renderDown, renderTool, rProj, fcEval, fcInsert, keyBones, keyFrames, keysOp, solveIK, shapeAdd, shapeBeginEdit, shapeEndEdit, shapeApplyMix, shapesPanel, buildMorphs, copyPose, pastePose, aeFit, drawAnimEd, get AE() { return AE; }, animSave, animLoad, opSpin, knifeCut, opMergeDistance, applyMods, modifiersPanel, spinPanel, E, eEnter, eExit, editTap, editDown, meshTool, opExtrude, opInset, opBevel, opSubdivide, opMerge, opDelete, opFill, opDuplicate, opFlip, opRecalc, opSmooth, opSelect, eModalEnd, loopCutAt, eHit, eProject, catmullClark, trisToQuads, eBuild, applyCam, frameModel, setDyntopo, detailFlood, voxelRemesh, BRUSH_INFO, get DY() { return DY; }, GP, GPS, gpNew, enter2D, enter3D, gpSetFrame, interpolateSequence, exportVideo, exportPNGs, gpCapture, get WS() { return WS; }, scene, renderer, paintTool, sculptTool, get stroke() { return stroke; }, get pStroke() { return pStroke; }, rayAt: typeof rayAt === 'function' ? rayAt : null, get M() { return M; }, setMode, startBind, humanoidTemplate, testPose, loadBase, fixMesh, subdivide, save, openProject, exportGlb, importScene, S, A, CAM, setFrame, get selJoint() { return selJoint; }, selectJoint, showSplash, pickType, pickBase, finishCreate, BASES, defaultsFor, setMaterialKind, fillColor, maskAll };
 })();
 }
 </script>
